@@ -368,6 +368,12 @@ sequence and their `blocked` flag; the original input sequence is not retained.
 public APIs install them only on new Scopes. A first write on an unbound Scope
 creates a private binding. Reads do not create bindings or storage.
 
+Use `ctx.binding(ref, scope=None)` for a declared leaf (path or Ref) and
+`compose.binding(scope)` for a Compose. Both return the immutable binding for
+that exact Scope or `None`, without searching ancestors or creating storage.
+Context defaults to `ctx.scope` and always queries its own Store. A binding can
+exist before the first write or after the last value or layer has been removed.
+
 `ctx.derive(bindings={target: binding})` configures declared leaf paths or Refs;
 a Compose object as target configures its contribution layers without replacing
 the Context value. An Identity alone is shorthand for `ScopeBinding((identity,))`.
@@ -382,23 +388,24 @@ root.declare({"settings": {"timeout": Schema.leaf(), "mode": Schema.leaf()}})
 root.set("settings.timeout", 30)
 
 feature_id = Identity("feature")
-mixin_id = Identity("mixin")
 feature = root.derive(bindings={"settings.mode": feature_id})
-mixin = root.derive(bindings={"settings.timeout": mixin_id})
+mixin = root.derive()
 feature.set("settings.mode", "fast")
 mixin.set("settings.timeout", 45)
+timeout = root.binding("settings.timeout", mixin.scope)
+assert timeout is not None
 
 agent = feature.derive(
     scope_parent=root.scope,
     bindings={
         "settings.mode": (Identity(), feature_id),
-        "settings.timeout": (Identity(), mixin_id),
+        "settings.timeout": (Identity(), timeout.identity),
     },
 )
-assert agent.parent is feature                 # lifecycle owner
-assert agent.scope.parent is root.scope       # visibility parent
+assert agent.parent is feature  # lifecycle owner
+assert agent.scope.parent is root.scope  # visibility parent
 assert agent.to_dict("settings") == {"mode": "fast", "timeout": 45}
-agent.set("settings.timeout", 60)              # writes its private first slot
+agent.set("settings.timeout", 60)  # writes its private first slot
 assert mixin.get("settings.timeout") == 45
 agent.delete("settings.timeout")
 assert agent.get("settings.timeout") == 45

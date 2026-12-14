@@ -87,6 +87,8 @@ def test_query_view_is_lazy_live_and_keeps_empty_identities_in_order() -> None:
     remove_hidden = tools.register(hidden, "hidden")
     source = tools.derive(binding=shared)
     scope = tools.derive(scope_parent=hidden, binding=(shared, empty))
+    binding = tools.binding(scope)
+    assert binding is not None and binding.identities == (shared, empty)
     view = tools.resolve(scope)
     assert isinstance(view, ComposeView)
     assert view.scope is scope and not view.local
@@ -102,6 +104,7 @@ def test_query_view_is_lazy_live_and_keeps_empty_identities_in_order() -> None:
     assert list(all_layers.identities()) == [key for key, _ in all_layers.items()]
     assert empty not in all_layers.identities()
     remove()
+    assert tools.binding(scope) is binding
     remove_hidden()
     assert not tuple(all_layers.identities())
     assert not tuple(view)
@@ -253,13 +256,17 @@ def test_derive_creates_fresh_scopes_without_changing_parent_binding() -> None:
     parent = Scope()
     values = Compose(factory=ValueLayer, query=collect_values)
     values.register(parent, "parent")
-    original = values._scope_bindings[parent]
+    original = values.binding(parent)
+    assert original is not None
+    inherited = parent.fork()
+    assert values.resolve(inherited) == ("parent",)
+    assert values.binding(inherited) is None
 
     first = values.derive(scope_parent=parent, binding=ScopeBinding())
     second = values.derive(scope_parent=parent, binding=ScopeBinding())
     assert first is not second
     assert first.parent == second.parent == parent
-    assert values._scope_bindings[parent] is original
+    assert values.binding(parent) is original
     assert values.resolve(parent) == ("parent",)
     assert values.resolve(first) == values.resolve(second) == ("parent",)
 
@@ -300,7 +307,7 @@ def test_derive_many_configures_all_composes_on_one_scope() -> None:
     assert tools.resolve(scope) == ()
     assert events.resolve(scope) == ("shared event",)
     assert unconfigured.resolve(scope) == ("inherited",)
-    assert tools._scope_bindings[scope].identities[0] is not identity
+    assert tools.binding(scope).identity is not identity
     remove = tools.register(scope, "private tool")
     assert tools.resolve(scope) == ("private tool",)
     assert tools.resolve(parent) == ("parent tool",)
@@ -319,7 +326,7 @@ def test_derive_many_handles_identity_lists_and_empty_configuration() -> None:
     config = ScopeBinding((Identity(), left_id, right_id))
     scope = Compose.derive_many(scope_parent=root, bindings={values: config})
     assert scope.parent is root
-    assert values._scope_bindings[scope] is config
+    assert values.binding(scope) is config
     assert values.resolve(scope) == ("left", "right")
     empty = Compose.derive_many(bindings={})
     assert empty.parent is None
@@ -357,7 +364,7 @@ def test_read_does_not_bind_and_first_write_prevents_later_rebinding() -> None:
     with pytest.raises(ValueError, match="immutable"):
         values._bind(scope, ScopeBinding((Identity(),), blocked=False))
     values.register(scope, "new")
-    assert values._scope_bindings[scope].identities[0] is identity
+    assert values.binding(scope).identity is identity
 
     implicit = Scope()
     values.register(implicit, "implicit")

@@ -5,10 +5,60 @@ import weakref
 
 import pytest
 
-from slyme.context import Context, Identity, Schema, Scope, ScopeBinding
+from slyme.context import (
+    Context,
+    ContextPathError,
+    Identity,
+    Schema,
+    Scope,
+    ScopeBinding,
+    ref,
+)
 from slyme.context.store import ContextStore, _ContextBinding
 from slyme.execution import await_result
 from slyme.utils.exception import BaseExceptionGroup
+
+
+def test_binding_selects_a_local_write_identity_without_copying_values() -> None:
+    root = Context()
+    other = Context()
+    key = ref("store.files")
+    try:
+        for ctx in (root, other):
+            ctx.declare({"store": {"files": Schema.leaf(mode="register")}})
+        assert root.binding(key) is None
+        root.register(key, "default")
+        source = root.derive()
+        assert source.get(key) == "default"
+        assert source.binding(key) is None
+        remove = source.register(key, "source")
+        saved = source.scope
+        binding = root.binding("store.files", saved)
+        assert binding is not None and binding is source.fork().binding(key)
+        assert other.binding(key, saved) is None
+
+        route = ScopeBinding([Identity(), binding.identity], blocked=True)
+        reader = root.derive(bindings={key: route})
+        assert reader.binding(key) is route
+        assert not reader.exists(key, local=True)
+        assert reader.get(key) == "source"
+        undo = reader.register(key, "wrapper")
+        assert reader.get(key) == "wrapper"
+        assert source.get(key) == "source"
+        undo()
+        remove()
+        assert not reader.exists(key)
+        assert source.binding(key) is binding
+        source.dispose()
+        assert root.binding(key, scope=saved) is binding
+        with pytest.raises(RuntimeError, match="disposed"):
+            source.binding(key, root.scope)
+        for path in ("store", "unknown"):
+            with pytest.raises(ContextPathError):
+                root.binding(path)
+    finally:
+        other.dispose()
+        root.dispose()
 
 
 def test_scope_release_is_sparse_and_saved_scopes_restore_their_bindings(

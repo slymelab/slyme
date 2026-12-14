@@ -8,6 +8,9 @@ breaking changes when they are documented here.
 
 ## [Unreleased]
 
+- Add `ctx.binding(ref, scope=None)` and `compose.binding(scope)` to inspect
+  a local `ScopeBinding` without inheriting or creating one.
+
 - Exclude local documentation dependencies from source distributions.
 
 - Remove `slyme.node.exception`; Node calls now propagate original exceptions

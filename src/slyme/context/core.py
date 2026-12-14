@@ -391,6 +391,16 @@ class Context(Generic[_F]):
         entry = self.resolve_entry(ref)
         return self._entry_value(entry, default, local=local)
 
+    def binding(
+        self, ref: ContextKey, scope: Scope | None = None
+    ) -> ScopeBinding | None:
+        """Return a declared leaf's binding for this Scope or the specified Scope.
+
+        Never inherit or create a binding. A binding need not hold a value.
+        """
+        entry = self.resolve_entry(ref, role="leaf")
+        return self._store._binding(self.scope if scope is None else scope, entry)
+
     def exists(self, ref: ContextKey, *, local: bool = False) -> bool:
         entry = self.resolve_entry(ref)
         return self._store.exists(self.scope, entry, local=local)

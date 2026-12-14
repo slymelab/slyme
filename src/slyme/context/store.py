@@ -77,6 +77,9 @@ class _ContextBinding:
             )
         )
 
+    def binding(self, scope: Scope) -> ScopeBinding | None:
+        return self._scope_bindings.get(scope)
+
     def _get_data(self, scope: Scope) -> _IdentityData | None:
         binding = self._scope_bindings.get(scope)
         return None if binding is None else self._data.get(binding.identity)
@@ -258,6 +261,10 @@ class ContextStore:
         if binding is None:
             return _MISSING
         return binding.get(scope, local=local)
+
+    def _binding(self, scope: Scope, entry: RefEntry[Any]) -> ScopeBinding | None:
+        field = self._data.get(entry)
+        return None if field is None else field.binding(scope)
 
     def _iter_items(
         self,

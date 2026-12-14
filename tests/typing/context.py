@@ -7,8 +7,13 @@ from typing import Any, Literal
 
 from typing_extensions import assert_type
 
-from slyme.context import Context, Lifecycle, Ref, RefEntry, Schema, Scope
+from slyme.context import Context, Lifecycle, Ref, RefEntry, Schema, Scope, ScopeBinding
 from slyme.context.core import ContextView
+
+
+def check_binding_types(ctx: Context, field: Ref[int], scope: Scope) -> None:
+    assert_type(ctx.binding(field), ScopeBinding | None)
+    assert_type(ctx.binding("value", scope), ScopeBinding | None)
 
 
 def check_batch_types(ctx: Context, schema: Schema, field: Ref[int]) -> None:

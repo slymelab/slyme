@@ -28,6 +28,7 @@ def check_types(scope: Scope) -> None:
         factory=ValueLayer[str], query=collect_values
     )
     assert_type(collected.resolve(scope), tuple[str, ...])
+    assert_type(collected.binding(scope), ScopeBinding | None)
     assert_type(collected.layers(scope), ComposeView[ValueLayer[str]])
     assert_type(collected.layers(), ComposeView[ValueLayer[str]])
     assert_type(

@@ -347,6 +347,12 @@ Context 的 parent 决定生命周期归属以及共享的 Schema 和 Store；Sc
 `ScopeBinding()` 默认创建一个私有、不阻断的 Identity。绑定不可变，公开 API 只在新 Scope
 上安装配置。未绑定 Scope 的首次写入会建立私有绑定；读取不创建绑定或存储。
 
+用 `ctx.binding(ref, scope=None)` 查询已声明叶子字段（路径或 Ref）的绑定，
+用 `compose.binding(scope)` 查询 Compose 的绑定。两者只返回指定 Scope
+自身的不可变绑定；未绑定时返回 `None`，不向祖先查找，也不创建存储。
+Context 默认使用 `ctx.scope`，始终查询自己的 Store。绑定可以在首次写入前就已存在，
+也可以在最后一个值或 Layer 被移除后保留。
+
 `ctx.derive(bindings={target: binding})` 的 target 可以是已声明的叶子路径或 Ref；
 使用 Compose 对象作为 target 时，配置其贡献层，不替换 Context 中的值。
 直接传 Identity 等价于 `ScopeBinding((identity,))`。未指定的目标正常继承。
@@ -360,23 +366,24 @@ root.declare({"settings": {"timeout": Schema.leaf(), "mode": Schema.leaf()}})
 root.set("settings.timeout", 30)
 
 feature_id = Identity("feature")
-mixin_id = Identity("mixin")
 feature = root.derive(bindings={"settings.mode": feature_id})
-mixin = root.derive(bindings={"settings.timeout": mixin_id})
+mixin = root.derive()
 feature.set("settings.mode", "fast")
 mixin.set("settings.timeout", 45)
+timeout = root.binding("settings.timeout", mixin.scope)
+assert timeout is not None
 
 agent = feature.derive(
     scope_parent=root.scope,
     bindings={
         "settings.mode": (Identity(), feature_id),
-        "settings.timeout": (Identity(), mixin_id),
+        "settings.timeout": (Identity(), timeout.identity),
     },
 )
-assert agent.parent is feature                 # 生命周期 owner
-assert agent.scope.parent is root.scope       # 可见性 parent
+assert agent.parent is feature  # 生命周期 owner
+assert agent.scope.parent is root.scope  # 可见性 parent
 assert agent.to_dict("settings") == {"mode": "fast", "timeout": 45}
-agent.set("settings.timeout", 60)              # 写入私有的第一项
+agent.set("settings.timeout", 60)  # 写入私有的第一项
 assert mixin.get("settings.timeout") == 45
 agent.delete("settings.timeout")
 assert agent.get("settings.timeout") == 45

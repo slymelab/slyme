@@ -165,6 +165,10 @@ class Compose(Generic[_L, _R]):
             )
         return scope
 
+    def binding(self, scope: Scope) -> ScopeBinding | None:
+        """Return this Scope's own binding without inheriting or creating one."""
+        return self._scope_bindings.get(scope)
+
     def _bind(self, scope: Scope, binding: ScopeBinding) -> None:
         previous = self._scope_bindings.get(scope)
         if previous is None:
