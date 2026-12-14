@@ -14,10 +14,10 @@ dynamic = ["version"]
 description = "Slyme is a highly composable functional execution framework."
 readme = "README.md"
 authors = [{ name = "The SlymeLab Team" }]
-license = "Apache-2.0"
+license = "MIT"
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",

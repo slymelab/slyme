@@ -151,4 +151,4 @@ composition. The [Context guide](docs/src/guide/essentials/context.md),
 [inspection guide](docs/src/guide/slyme-in-depth/inspection.md) cover advanced
 capabilities independently. [CONTRIBUTING.md](CONTRIBUTING.md) describes the
 locked development environment and checks. Report vulnerabilities as described in
-[SECURITY.md](SECURITY.md). Licensed under Apache-2.0.
+[SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).
