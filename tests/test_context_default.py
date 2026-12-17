@@ -304,7 +304,7 @@ def test_node_result_uses_scoped_data_tree_rules() -> None:
 def test_failed_default_application_releases_partial_root(monkeypatch) -> None:
     from slyme.context import core
 
-    apply_defaults = core._apply
+    apply_defaults = core._install_defaults
     constructed = []
 
     def fail(ctx):
@@ -312,7 +312,7 @@ def test_failed_default_application_releases_partial_root(monkeypatch) -> None:
         apply_defaults(ctx)
         raise ValueError("applying defaults failed")
 
-    monkeypatch.setattr(core, "_apply", fail)
+    monkeypatch.setattr(core, "_install_defaults", fail)
     with pytest.raises(ValueError, match="applying defaults failed"):
         Context()
     ctx = constructed[0]
@@ -427,3 +427,22 @@ def test_tree_layer_empty_registrations_can_be_disposed_independently() -> None:
     other()
     assert compose.resolve(ctx.scope).handlers == DATA_RULES.handlers
     ctx.dispose()
+
+
+def test_constructor_binds_root_paths_before_installing_defaults_and_facet() -> None:
+    identity = Identity()
+    root = Context(
+        bindings={DATA_TREE_REF: identity},
+        facet_factory=lambda ctx: ctx.get(DATA_TREE_REF, local=True),
+    )
+    try:
+        assert root.binding(DATA_TREE_REF).identity is identity
+        assert root.facet is root.get(DATA_TREE_REF)
+        assert root.facet.resolve(root.scope).handlers
+        child = root.derive(bindings={DATA_TREE_REF: ScopeBinding(blocked=True)})
+        assert not child.exists(DATA_TREE_REF)
+        assert root.get(DATA_TREE_REF) is root.facet
+        assert child.bind({DATA_TREE_REF: None}) is None
+        assert child.get(DATA_TREE_REF) is root.facet
+    finally:
+        root.dispose()

@@ -4,7 +4,7 @@ from typing import Literal
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, Ref, Schema, ScopeBinding
+from slyme.context import Compose, Context, Identity, Ref, Schema, Scope, ScopeBinding
 from slyme.context.default import DATA_TREE_REF
 from slyme.context.schema import ContextPathError
 from tests.compose_helpers import ValueLayer, collect_values
@@ -162,7 +162,7 @@ def test_derive_allocates_distinct_identities_for_separate_bindings() -> None:
 
 
 @pytest.mark.parametrize("path", ["missing", "group", ""])
-def test_derive_validates_all_paths_before_creating_a_child(path: str) -> None:
+def test_derive_validates_all_paths_and_disposes_failed_child(path: str) -> None:
     root = Context()
     root.declare({"group": {"value": Schema.leaf()}})
     children = tuple(root._lifecycle._effects)
@@ -172,38 +172,32 @@ def test_derive_validates_all_paths_before_creating_a_child(path: str) -> None:
             bindings={
                 "group.value": ScopeBinding(blocked=True),
                 path: ScopeBinding(blocked=True),
-            }
+            },
         )
     assert tuple(root._lifecycle._effects) == children
     assert root._store._data == bindings
     root.dispose()
 
 
-def test_derive_releases_partial_bindings_on_conflict() -> None:
+def test_last_spelling_of_a_path_wins_without_retaining_earlier_identities() -> None:
     shared_identity = Identity("shared")
     root = Context()
     root.declare({"value": Schema.leaf()})
     peer = root.derive(
-        bindings={"value": ScopeBinding((shared_identity,), blocked=False)}
+        bindings={"value": ScopeBinding((shared_identity,), blocked=False)},
     )
     peer.set("value", "retained")
     binding = root._store._data[root.resolve_entry("value")]
-    children = tuple(root._lifecycle._effects)
-    with pytest.raises(ValueError, match="immutable"):
-        root.derive(
-            bindings={
-                "value": ScopeBinding((shared_identity,), blocked=True),
-                Ref("value"): ScopeBinding(),
-            }
-        )
-    assert tuple(root._lifecycle._effects) == children
+    last = ScopeBinding()
+    child = root.derive(bindings={"value": shared_identity, Ref("value"): last})
+    assert child.binding("value") is last
     assert binding._data[shared_identity].scopes == {peer.scope}
     assert not shared_identity.blocked
     assert peer.get("value") == "retained"
     root.dispose()
 
 
-def test_empty_derive_still_creates_a_scope_and_lifetime() -> None:
+def test_derive_with_empty_bindings_creates_a_scope_and_lifetime() -> None:
     root = Context()
     root.declare({"value": Schema.leaf()})
     root.set("value", "parent")
@@ -271,7 +265,7 @@ def test_context_children_do_not_propagate_the_parents_subclass(method) -> None:
     assert not root.children
 
 
-def test_derive_selects_visibility_parents_independently_of_lifecycle() -> None:
+def test_fork_selects_visibility_parents_independently_of_lifecycle() -> None:
     root = Context()
     root.declare({"value": Schema.leaf(), "other": Schema.leaf()})
     owner = root.fork(scope=root.scope.fork())
@@ -280,9 +274,8 @@ def test_derive_selects_visibility_parents_independently_of_lifecycle() -> None:
     provider.set("other", "provider")
     original = provider.scope.parent
     identity = Identity()
-    child = owner.derive(
-        scope_label="derived",
-        scope_parent=provider.scope,
+    child = owner.fork(
+        scope=provider.scope.fork(label="derived"),
         bindings={"value": ScopeBinding((identity,), blocked=True)},
     )
     assert child.parent is owner
@@ -332,11 +325,11 @@ def test_derive_without_bindings_creates_an_owned_inheriting_scope(options) -> N
         child.get("value")
 
 
-def test_derive_without_bindings_accepts_independent_scope_and_label() -> None:
+def test_fork_without_bindings_accepts_independent_scope_and_label() -> None:
     root = Context()
     root.declare({"value": Schema.leaf()})
     root.set("value", "parent")
-    child = root.derive(scope_parent=None, scope_label="independent", bindings=None)
+    child = root.fork(scope=Scope(label="independent"), bindings=None)
     assert child.parent is root
     assert child.scope.label == "independent"
     assert tuple(child.scope.lineage()) == (child.scope,)
@@ -347,7 +340,7 @@ def test_derive_without_bindings_accepts_independent_scope_and_label() -> None:
     root.dispose()
 
 
-def test_derive_selects_fields_and_allows_an_independent_root_scope() -> None:
+def test_fork_selects_fields_and_allows_an_independent_root_scope() -> None:
     root = Context()
     root.declare({"first": Schema.leaf(), "second": Schema.leaf()})
     left_id, right_id = Identity(), Identity()
@@ -359,12 +352,12 @@ def test_derive_selects_fields_and_allows_an_independent_root_scope() -> None:
         bindings={
             "first": ScopeBinding((Identity(), left_id, right_id)),
             "second": ScopeBinding((Identity(), right_id)),
-        }
+        },
     )
     assert child.scope.parent is root.scope
     assert child.get("first") == "left"
     assert child.get("second") == "right"
-    independent = root.derive(scope_parent=None, scope_label="independent")
+    independent = root.fork(scope=Scope(label="independent"))
     assert independent.parent is root
     assert independent.scope.parent is None
     assert independent.get("second", None) is None
@@ -459,18 +452,18 @@ def test_failed_mixed_configuration_releases_context_data_and_child() -> None:
     root.declare({"value": Schema.leaf()})
     values = Compose(factory=ValueLayer, query=collect_values)
     children = tuple(root._lifecycle._effects)
-    with pytest.raises(ValueError, match="immutable"):
+    with pytest.raises(ValueError, match="writable Identity"):
         root.derive(
             bindings={
                 values: ScopeBinding(blocked=True),
                 "value": ScopeBinding(blocked=True),
-                Ref("value"): ScopeBinding(blocked=True),
+                Ref("value"): [],
             },
             facet_factory=lambda child: pytest.fail("Bindings must succeed first"),
         )
     assert tuple(root._lifecycle._effects) == children
     assert not root.children
-    assert not root._store._data[root.resolve_entry("value")]._data
+    assert root.resolve_entry("value") not in root._store._data
     assert not tuple(values.layers())
     root.dispose()
 
@@ -488,7 +481,7 @@ def test_duplicate_path_spellings_accept_identical_binding_values() -> None:
 
 
 @pytest.mark.parametrize("level", ["none", "scope", "identity"])
-def test_context_and_compose_derivations_keep_the_explicit_binding(
+def test_context_and_compose_bindings_keep_the_explicit_binding(
     level: str,
 ) -> None:
     root = Context()
@@ -504,18 +497,16 @@ def test_context_and_compose_derivations_keep_the_explicit_binding(
         else ScopeBinding()
     )
     child = root.derive(bindings={"value": config, values: config})
-    independent = values.derive(scope_parent=root.scope, binding=config)
-    batch = Compose.derive_many(scope_parent=root.scope, bindings={values: config})
+    independent = root.scope.fork()
+    values.bind(independent, config)
     bindings = (
         root._store._data[root.resolve_entry("value")]._scope_bindings[child.scope],
         values._scope_bindings[child.scope],
         values._scope_bindings[independent],
-        values._scope_bindings[batch],
     )
     assert all(binding is config for binding in bindings)
     assert child.get("value", None) == ("parent" if level == "none" else None)
     assert values.resolve(independent) == (("parent",) if level == "none" else ())
-    assert values.resolve(batch) == values.resolve(independent)
     assert independent.parent == root.scope
     root.dispose()
 
@@ -532,13 +523,12 @@ def test_identity_shorthand_keeps_its_policy_without_a_scope_barrier(
     identity = Identity(blocked=blocked)
     child = root.derive(bindings={"value": identity, values: identity})
     peer = root.derive(bindings={"value": ScopeBinding((identity,))})
-    independent = values.derive(scope_parent=root.scope, binding=identity)
-    batch = Compose.derive_many(scope_parent=root.scope, bindings={values: identity})
+    independent = root.scope.fork()
+    values.bind(independent, identity)
     bindings = (
         root._store._data[root.resolve_entry("value")]._scope_bindings[child.scope],
         values._scope_bindings[child.scope],
         values._scope_bindings[independent],
-        values._scope_bindings[batch],
     )
     assert all(
         binding.identities[0] is identity and not binding.blocked
@@ -550,11 +540,10 @@ def test_identity_shorthand_keeps_its_policy_without_a_scope_barrier(
     assert peer.get("value") == "shared"
     remove = child.effect(lambda: values.register(child.scope, "shared"))
     expected = ("shared",) if blocked else ("shared", "parent")
-    assert values.resolve(independent) == values.resolve(batch) == expected
+    assert values.resolve(independent) == expected
     child.delete("value")
     remove()
     assert peer.get("value", None) == (None if blocked else "parent")
-    assert values.resolve(batch) == (() if blocked else ("parent",))
     root.dispose()
 
 
@@ -585,11 +574,12 @@ def test_default_binding_falls_back_after_local_value_removal(
     root.dispose()
 
 
-def test_compose_derive_does_not_register_a_context_or_own_contributions() -> None:
+def test_compose_bind_does_not_register_a_context_or_own_contributions() -> None:
     root = Context()
     values = Compose(factory=ValueLayer, query=collect_values)
     children = tuple(root._lifecycle._effects)
-    scope = values.derive(scope_parent=root.scope, binding=ScopeBinding())
+    scope = root.scope.fork()
+    values.bind(scope, ScopeBinding())
     assert tuple(root._lifecycle._effects) == children
     assert scope not in root._store._scope_usages
     remove = values.register(scope, "independent")

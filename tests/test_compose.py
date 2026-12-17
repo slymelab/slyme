@@ -57,8 +57,10 @@ def test_registration_origin_and_factory_closure_across_shared_writers() -> None
         return layer
 
     tools = Compose(factory=factory)
-    left = tools.derive(binding=shared, scope_label="left")
-    right = tools.derive(binding=(shared, Identity()), scope_label="right")
+    left = Scope(label="left")
+    tools.bind(left, shared)
+    right = Scope(label="right")
+    tools.bind(right, (shared, Identity()))
     first = tools.register(left, "search")
     second = tools.register(left, "search")
     third = tools.register(right, "search")
@@ -85,8 +87,10 @@ def test_query_view_is_lazy_live_and_keeps_empty_identities_in_order() -> None:
     shared, empty = Identity(), Identity(blocked=True)
     hidden = Scope()
     remove_hidden = tools.register(hidden, "hidden")
-    source = tools.derive(binding=shared)
-    scope = tools.derive(scope_parent=hidden, binding=(shared, empty))
+    source = Scope()
+    tools.bind(source, shared)
+    scope = hidden.fork()
+    tools.bind(scope, (shared, empty))
     binding = tools.binding(scope)
     assert binding is not None and binding.identities == (shared, empty)
     view = tools.resolve(scope)
@@ -141,11 +145,10 @@ def test_query_follows_explicit_identity_order_then_parent() -> None:
     right = root.fork(label="right")
     values = Compose(factory=ValueLayer, query=collect_values)
     left_id, right_id = Identity(), Identity()
-    values._bind(left, ScopeBinding((left_id,)))
-    values._bind(right, ScopeBinding((right_id,)))
-    child = values.derive(
-        scope_parent=root, binding=ScopeBinding((Identity(), left_id, right_id))
-    )
+    values.bind(left, ScopeBinding((left_id,)))
+    values.bind(right, ScopeBinding((right_id,)))
+    child = root.fork()
+    values.bind(child, ScopeBinding((Identity(), left_id, right_id)))
     values.register(root, "root")
     values.register(left, "left")
     values.register(right, "right")
@@ -228,19 +231,15 @@ def test_registration_preserves_payload_and_assigns_independent_ids() -> None:
     assert not tuple(values.layers())
 
 
-def test_derive_shares_identity_only_in_that_compose() -> None:
+def test_bind_shares_identity_only_in_that_compose() -> None:
     identity = Identity()
     shared = Compose(factory=ValueLayer, query=collect_values)
     independent = Compose(factory=ValueLayer, query=collect_values)
 
-    left = shared.derive(
-        scope_parent=Scope(label="left"),
-        binding=ScopeBinding((identity,), blocked=True),
-    )
-    right = shared.derive(
-        scope_parent=Scope(label="right"),
-        binding=ScopeBinding((identity,), blocked=True),
-    )
+    left = Scope(label="left").fork()
+    shared.bind(left, ScopeBinding((identity,), blocked=True))
+    right = Scope(label="right").fork()
+    shared.bind(right, ScopeBinding((identity,), blocked=True))
     shared.register(left, "left")
     shared.register(right, "right")
     independent.register(left, "independent")
@@ -252,7 +251,7 @@ def test_derive_shares_identity_only_in_that_compose() -> None:
     assert set(shared._buckets) == {identity}
 
 
-def test_derive_creates_fresh_scopes_without_changing_parent_binding() -> None:
+def test_binding_children_does_not_change_parent_binding() -> None:
     parent = Scope()
     values = Compose(factory=ValueLayer, query=collect_values)
     values.register(parent, "parent")
@@ -262,8 +261,10 @@ def test_derive_creates_fresh_scopes_without_changing_parent_binding() -> None:
     assert values.resolve(inherited) == ("parent",)
     assert values.binding(inherited) is None
 
-    first = values.derive(scope_parent=parent, binding=ScopeBinding())
-    second = values.derive(scope_parent=parent, binding=ScopeBinding())
+    first = parent.fork()
+    values.bind(first, ScopeBinding())
+    second = parent.fork()
+    values.bind(second, ScopeBinding())
     assert first is not second
     assert first.parent == second.parent == parent
     assert values.binding(parent) is original
@@ -278,7 +279,7 @@ def test_derive_creates_fresh_scopes_without_changing_parent_binding() -> None:
     assert values.resolve(first) == ("parent",)
 
 
-def test_derive_many_configures_all_composes_on_one_scope() -> None:
+def test_several_composes_can_bind_one_scope() -> None:
     parent = Scope(label="parent")
     tools, events, unconfigured = (
         Compose(factory=ValueLayer, query=collect_values),
@@ -289,18 +290,12 @@ def test_derive_many_configures_all_composes_on_one_scope() -> None:
     events.register(parent, "parent event")
     unconfigured.register(parent, "inherited")
     identity = Identity()
-    peer = events.derive(
-        scope_parent=None, binding=ScopeBinding((identity,), blocked=True)
-    )
+    peer = Scope()
+    events.bind(peer, ScopeBinding((identity,), blocked=True))
     events.register(peer, "shared event")
-    scope = Compose.derive_many(
-        scope_label="derived",
-        scope_parent=parent,
-        bindings={
-            tools: ScopeBinding(blocked=True),
-            events: ScopeBinding((identity,), blocked=True),
-        },
-    )
+    scope = parent.fork(label="derived")
+    tools.bind(scope, ScopeBinding(blocked=True))
+    events.bind(scope, ScopeBinding((identity,), blocked=True))
     assert scope.label == "derived"
     assert scope.parent == parent
     assert tuple(scope.lineage()) == (scope, parent)
@@ -315,66 +310,53 @@ def test_derive_many_configures_all_composes_on_one_scope() -> None:
     assert tools.resolve(scope) == ()
 
 
-def test_derive_many_handles_identity_lists_and_empty_configuration() -> None:
+def test_bind_accepts_identity_lists_and_preserves_unconfigured_scopes() -> None:
     root = Scope()
     values = Compose(factory=ValueLayer, query=collect_values)
     left_id, right_id = Identity(), Identity()
-    left = values.derive(scope_parent=root, binding=left_id)
-    right = values.derive(scope_parent=root, binding=right_id)
+    left = root.fork()
+    values.bind(left, left_id)
+    right = root.fork()
+    values.bind(right, right_id)
     values.register(left, "left")
     values.register(right, "right")
     config = ScopeBinding((Identity(), left_id, right_id))
-    scope = Compose.derive_many(scope_parent=root, bindings={values: config})
+    scope = root.fork()
+    values.bind(scope, config)
     assert scope.parent is root
     assert values.binding(scope) is config
     assert values.resolve(scope) == ("left", "right")
-    empty = Compose.derive_many(bindings={})
+    empty = Scope()
     assert empty.parent is None
     assert values.resolve(empty) == ()
 
 
-def test_internal_binding_is_idempotent_and_rejects_rebinding() -> None:
-    left = Scope(label="left")
-    right = Scope(label="right")
+def test_rebinding_does_not_move_or_revoke_existing_contributions() -> None:
+    writer, reader = Scope(), Scope()
     values = Compose(factory=ValueLayer, query=collect_values)
-    first = Identity()
-    second = Identity()
-
-    values._bind(left, ScopeBinding((first,), blocked=False))
-    values._bind(left, ScopeBinding((first,), blocked=False))
-    with pytest.raises(ValueError, match="immutable"):
-        values._bind(left, ScopeBinding((second,), blocked=False))
-
-    values._bind(right, ScopeBinding((first,), blocked=False))
-    values.register(right, "shared")
-    assert values.resolve(left) == ("shared",)
-
-
-def test_read_does_not_bind_and_first_write_prevents_later_rebinding() -> None:
-    scope = Scope()
-    values = Compose(factory=ValueLayer, query=collect_values)
-    identity = Identity()
-
-    assert values.resolve(scope) == ()
-    values._bind(scope, ScopeBinding((identity,), blocked=False))
-    remove = values.register(scope, "value")
-    remove()
-
-    assert values.resolve(scope) == ()
-    with pytest.raises(ValueError, match="immutable"):
-        values._bind(scope, ScopeBinding((Identity(),), blocked=False))
-    values.register(scope, "new")
-    assert values.binding(scope).identity is identity
-
-    implicit = Scope()
-    values.register(implicit, "implicit")
-    with pytest.raises(ValueError, match="immutable"):
-        values._bind(implicit, ScopeBinding((identity,), blocked=False))
+    assert values.resolve(writer) == ()
+    assert values.binding(writer) is None
+    remove_old = values.register(writer, "old")
+    old = values.binding(writer).identity
+    new = Identity()
+    values.bind(writer, new)
+    remove_new = values.register(writer, "new")
+    values.bind(reader, [old, new])
+    assert values.resolve(reader) == ("old", "new")
+    assert values.resolve(writer) == ("new",)
+    remove_old()
+    assert values.resolve(reader) == ("new",)
+    values.bind(writer, None)
+    assert values.binding(writer) is None
+    assert values.resolve(writer) == ()
+    remove_new()
+    assert values.resolve(reader) == ()
 
 
 def test_empty_binding_does_not_retain_an_unreferenced_scope() -> None:
     values = Compose(factory=ValueLayer, query=collect_values)
-    scope = values.derive(scope_parent=Scope(), binding=ScopeBinding())
+    scope = Scope().fork()
+    values.bind(scope, ScopeBinding())
     scope_ref = weakref.ref(scope)
 
     del scope
@@ -389,13 +371,12 @@ def test_lookup_visits_a_shared_identity_only_once() -> None:
     identity = Identity()
     values = Compose(factory=ValueLayer, query=collect_values)
 
-    left = values.derive(
-        scope_parent=root, binding=ScopeBinding((identity,), blocked=False)
-    )
-    right = values.derive(
-        scope_parent=root, binding=ScopeBinding((identity,), blocked=False)
-    )
-    child = values.derive(scope_parent=left, binding=ScopeBinding((identity, identity)))
+    left = root.fork()
+    values.bind(left, ScopeBinding((identity,), blocked=False))
+    right = root.fork()
+    values.bind(right, ScopeBinding((identity,), blocked=False))
+    child = left.fork()
+    values.bind(child, ScopeBinding((identity, identity)))
     values.register(left, "left")
     values.register(right, "right")
     values.register(root, "root")
@@ -416,8 +397,8 @@ def test_sparse_reads_see_new_bindings_without_allocating_identities(
     values = Compose(factory=ValueLayer, query=collect_values)
 
     assert values.resolve(child) == ()
-    values._bind(left, ScopeBinding((identity,), blocked=False))
-    values._bind(right, ScopeBinding((identity,), blocked=False))
+    values.bind(left, ScopeBinding((identity,), blocked=False))
+    values.bind(right, ScopeBinding((identity,), blocked=False))
     remove = values.register(left, "shared")
     assert values.resolve(child) == ("shared",)
     values.register(root, "root")
@@ -481,12 +462,10 @@ def test_compose_disposer_does_not_retain_an_already_removed_value() -> None:
 def test_bucket_is_removed_after_the_last_shared_identity_entry_leaves() -> None:
     values = Compose(factory=ValueLayer, query=collect_values)
     identity = Identity()
-    left = values.derive(
-        scope_parent=Scope(), binding=ScopeBinding((identity,), blocked=True)
-    )
-    right = values.derive(
-        scope_parent=Scope(), binding=ScopeBinding((identity,), blocked=True)
-    )
+    left = Scope().fork()
+    values.bind(left, ScopeBinding((identity,), blocked=True))
+    right = Scope().fork()
+    values.bind(right, ScopeBinding((identity,), blocked=True))
     remove_left = values.register(left, "left")
     bucket = values._buckets[identity]
     remove_right = values.register(right, "right")
@@ -559,24 +538,17 @@ def test_layer_disposer_owns_cleanup_state_and_releases_it_after_disposal() -> N
 
 
 @pytest.mark.parametrize("keep_other_entry", [False, True])
-def test_value_finalizer_can_add_to_the_same_identity(keep_other_entry: bool) -> None:
+def test_registration_reuses_only_an_active_layer(keep_other_entry: bool) -> None:
     values = Compose(factory=ValueLayer, query=collect_values)
     identity = Identity()
-    scope = values.derive(
-        scope_parent=Scope(), binding=ScopeBinding((identity,), blocked=True)
-    )
-    remove_new = []
-
-    class Value:
-        def __del__(self):
-            remove_new.append(values.register(scope, "new"))
-
-    remove = values.register(scope, Value())
+    scope = Scope()
+    values.bind(scope, identity)
+    remove = values.register(scope, "old")
     bucket = values._buckets[identity]
     if keep_other_entry:
         remove_other = values.register(scope, "other")
     remove()
-    assert len(remove_new) == 1
+    remove_new = values.register(scope, "new")
     if keep_other_entry:
         assert values._buckets[identity] is bucket
         assert values.resolve(scope) == ("other", "new")
@@ -586,7 +558,7 @@ def test_value_finalizer_can_add_to_the_same_identity(keep_other_entry: bool) ->
         assert not bucket.data
         assert values._buckets[identity] is not bucket
     assert values.resolve(scope) == ("new",)
-    remove_new[0]()
+    remove_new()
     assert not values._buckets
 
 
@@ -647,9 +619,10 @@ def test_all_values_are_explicit_and_scoped_reads_do_not_leak() -> None:
     right = Scope(label="right")
     values = Compose(factory=ValueLayer, query=collect_values)
     left_id, right_id = Identity(), Identity()
-    values._bind(left, ScopeBinding((left_id,)))
-    values._bind(right, ScopeBinding((right_id,)))
-    combined = values.derive(binding=ScopeBinding((Identity(), left_id, right_id)))
+    values.bind(left, ScopeBinding((left_id,)))
+    values.bind(right, ScopeBinding((right_id,)))
+    combined = Scope()
+    values.bind(combined, ScopeBinding((Identity(), left_id, right_id)))
     values.register(left, "left")
     values.register(right, "right")
 
@@ -681,10 +654,10 @@ def test_context_data_and_scope_identity_are_orthogonal() -> None:
     root = Context()
     root.declare(R)
     left_id, right_id = Identity(), Identity()
-    left = root.derive(scope_parent=None, bindings={ref: left_id})
-    right = root.derive(scope_parent=None, bindings={ref: right_id})
-    combined = root.derive(
-        scope_parent=None, bindings={ref: ScopeBinding((Identity(), left_id, right_id))}
+    left = root.fork(scope=Scope(), bindings={ref: left_id})
+    right = root.fork(scope=Scope(), bindings={ref: right_id})
+    combined = root.fork(
+        scope=Scope(), bindings={ref: ScopeBinding((Identity(), left_id, right_id))}
     )
     left.set(ref, "left")
     right.set(ref, "right")

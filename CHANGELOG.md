@@ -8,6 +8,17 @@ breaking changes when they are documented here.
 
 ## [Unreleased]
 
+### Scope bindings (breaking)
+
+- `ctx.derive()` is shorthand for `ctx.fork(scope=ctx.scope.fork())`. For a
+  different visibility parent or label, pass an explicit Scope to `fork()`.
+  Construction, `fork()` and `derive()` accept `bindings`. Roots declare framework
+  paths, apply bindings, then install defaults before creating the facet.
+- Use `ctx.bind(bindings)` or `compose.bind(scope, binding)` to replace local
+  bindings. Pass `None` for a target to remove its binding. Create Scopes
+  explicitly instead of using `Compose.derive()` or `Compose.derive_many()`.
+  Binding is assignment, not a reversible registration. Existing registrations
+  retain their original cleanup targets.
 - Add `ctx.binding(ref, scope=None)` and `compose.binding(scope)` to inspect
   a local `ScopeBinding` without inheriting or creating one.
 
@@ -163,17 +174,10 @@ breaking changes when they are documented here.
   leaf mappings of the root or a selected container.
 - Added `Compose` for reversible registrations in application-defined layers,
   resolved through Scope C3 lookup and caller-supplied queries.
-- Added immutable Compose-local identity bindings so selected Scopes can share
-  contribution storage without changing other Scope lookup; Context leaves
-  support the same identity-sharing rules through `derive(bindings=...)`.
+- Added per-target identity bindings for sharing Context and Compose storage.
 - Added Schema-owned write modes and immutable `Identity` objects with optional
   identity-level barriers. `ScopeBinding` specifies identity and Scope-local
   barriers independently of payload lifetime. Both default to unblocked.
-- Added keyword-only `Context.derive(label=..., parents=..., bindings=...)` to
-  create an owned child Context and one configured Scope. `Compose.derive()`
-  and static `Compose.derive_many()` create a Scope for one or multiple Composes
-  without lifecycle ownership; both require explicit parents. Derive APIs accept
-  ScopeBinding or Identity configurations, not None; Compose.derive requires its binding.
 
 ### Fixed
 
@@ -278,10 +282,7 @@ breaking changes when they are documented here.
 - Removed execution-mode decorators and separate async Node, Wrapper, evaluator,
   sequence, and Context lifecycle APIs. Use the unified APIs and `await_result()`
   when immediate and awaitable results are both possible.
-- Removed public `Context.bind()`, `Context.isolate()`, and in-place Compose binding.
-  Configure new Scopes through `Context.derive(bindings=...)` or
-  `Compose.derive()` / `derive_many()`, using immutable `Identity` and `ScopeBinding`
-  values. `Context.fork()` only creates a lifetime with a supplied or shared Scope.
+- Removed `Context.isolate()`.
 - Removed the `ContextElement` base class; Context and ContextView retain their
   data access methods without a shared abstract base.
 - Removed `ContextView.extract()`. Views provide only `get/exists/keys/to_dict/flatten`;
@@ -386,8 +387,8 @@ breaking changes when they are documented here.
 - Scope viewers, Context-binding identities, and Schema declarations use direct
   ownership records managed by internal registration and cleanup methods. Compose
   keeps contributing Scopes by registration token and removes each layer after
-  its last registration is withdrawn. Cleanup preserves failure replay and
-  reentrant identity reuse; cleared values do not return when an identity is reused.
+  its last registration is withdrawn. Cleanup failures are replayed; cleared
+  values do not return when an identity is reused.
 - Raised the minimum supported Python version from 3.9 to 3.10, following the
   upstream CPython maintenance lifecycle, and adopted native 3.10 typing syntax.
 - Renamed `RefFactory` to `Schema` and aligned Context construction and

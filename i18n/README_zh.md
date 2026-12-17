@@ -153,7 +153,7 @@ Auto 独立管理全部完成后汇总的求值策略，Context 独立管理递�
 
 `Schema.leaf()` 默认使用 `mode="assign"`，允许 `set()`/`delete()`；声明 `mode="register"` 后，改用 `ctx.register(ref, value)` 及其 disposer 撤销。两种模式互不允许对方的写入操作。删除 container（包括 `ctx.delete("")`）时，任何 `register` 后代都会使操作在修改数据前报错。模式约束的是绑定，而不是所存对象是否可变。
 
-Context 根持有实时 `Schema` 引用，并拥有应用数据存储与生命周期树。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。`Context.fork()` 创建由当前 Context 管理的子 Context，默认共享当前 Scope；需要独立的局部可见身份时，应传入 `scope=ctx.scope.fork()`。`Scope.fork()` 创建单 parent 子级，`Scope(parent=...)` 显式选择父级。每个字段或 Compose 可通过 `ScopeBinding((local, shared, fallback))` 指定有序 Identity 列表：第一项负责写入，读取依次查找列表及父 Scope，同一 Identity 只在首次出现时参与读取。`local=True` 只读取第一项。Identity 的 `blocked=True` 在该项之后停止查找；ScopeBinding 的 `blocked=True` 在列表之后阻断父级回退。`Compose.derive(scope_parent=..., binding=...)` 与 `Compose.derive_many(scope_parent=..., bindings=...)` 创建配置好的 Scope，不管理生命周期。`ctx.derive(scope_parent=..., bindings=...)` 同时创建生命周期子级；省略 scope_parent 时继承当前 Scope，显式 `scope_parent=None` 创建独立 Scope。绑定值可为 ScopeBinding、Identity 或 Iterable[Identity]；直接传 Identity 等价于 `ScopeBinding((identity,))`，默认 `ScopeBinding()` 创建一个私有且不阻断的 Identity。Scope 与绑定均不可变。`effect()` 管理同步或异步 setup 和 cleanup，`register()` 与 `declare()` 管理同步注册清理。`dispose()` 在同步完成时返回 `None`，否则返回剩余清理的 awaitable。两种情况统一使用 `await await_result(ctx.dispose())`，其中 `await_result` 从 `slyme.execution` 导入。一棵 Context 树及其可变的 Schema 和 Compose 对象只归属于一个线程；异步执行时也只归属于一个事件循环，框架不会通过线程身份检查主动执行这一约束。worker 线程或进程应只接收普通输入值，并把结果返回 owner 线程后再修改 Context。注册操作会返回可用于提前移除的精确 disposer：
+Context 根持有实时 `Schema` 引用，并拥有应用数据存储与生命周期树。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。`Context.fork()` 创建由当前 Context 管理的子 Context，默认共享当前 Scope；需要继承父级并隔离本地写入时，使用 `ctx.derive()`，等价于 `ctx.fork(scope=ctx.scope.fork())`。`Scope.fork()` 创建单 parent 子级，`Scope(parent=...)` 显式选择父级。每个字段或 Compose 可通过 `ScopeBinding((local, shared, fallback))` 指定有序 Identity 列表：第一项负责写入，读取依次查找列表及父 Scope，同一 Identity 只在首次出现时参与读取。`local=True` 只读取第一项。Identity 的 `blocked=True` 在该项之后停止查找；ScopeBinding 的 `blocked=True` 在列表之后阻断父级回退。构造 Context、调用 `ctx.fork()` 或 `ctx.derive()` 时可传入 `bindings`，在根默认值写入和 facet 创建前生效。`ctx.bind(bindings)` 和 `compose.bind(scope, binding)` 可以覆盖已有绑定；传入 `None` 移除指定绑定。绑定可为 ScopeBinding、Identity 或 Iterable[Identity]。Scope 和 ScopeBinding 对象不可变，但同一 Scope 上的绑定可以替换，不自动迁移已有值和注册。`effect()` 管理同步或异步 setup 和 cleanup，`register()` 与 `declare()` 管理同步注册清理。`dispose()` 在同步完成时返回 `None`，否则返回剩余清理的 awaitable。两种情况统一使用 `await await_result(ctx.dispose())`，其中 `await_result` 从 `slyme.execution` 导入。一棵 Context 树及其可变的 Schema 和 Compose 对象只归属于一个线程；异步执行时也只归属于一个事件循环，框架不会通过线程身份检查主动执行这一约束。worker 线程或进程应只接收普通输入值，并把结果返回 owner 线程后再修改 Context。注册操作会返回可用于提前移除的精确 disposer：
 
 ```python
 from slyme.context import Compose, Context, Schema
@@ -177,7 +177,7 @@ hooks = Compose(
     query=lambda layers: tuple(value for layer in layers for value in layer.values()),
 )
 root.register(R.resolve("hooks"), hooks)
-agent = root.derive(scope_label="agent")
+agent = root.fork(scope=root.scope.fork(label="agent"))
 
 root.effect(lambda: hooks.register(root.scope, "root"))
 agent.effect(lambda: agent.get(R.resolve("hooks")).register(agent.scope, "agent"))

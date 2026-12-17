@@ -48,7 +48,7 @@ def test_binding_normalizes_equivalent_routes_without_changing_the_write_target(
     scope = Scope()
     store = _ContextBinding()
     compose = Compose(factory=ValueLayer, query=collect_values)
-    for bind in (store.bind, compose._bind):
+    for bind in (store.bind, compose.bind):
         bind(scope, binding)
         bind(scope, canonical)
     store.set(scope, "value")
@@ -97,7 +97,7 @@ def test_derive_accepts_iterable_bindings_for_context_and_compose() -> None:
     provider.set("value", "shared")
     provider.effect(lambda: values.register(provider.scope, "shared"))
     consumer = root.derive(
-        bindings={"value": [local, shared], values: iter((local, shared))}
+        bindings={"value": [local, shared], values: iter((local, shared))},
     )
     assert consumer.get("value") == "shared"
     assert values.resolve(consumer.scope) == ("shared",)
@@ -105,10 +105,9 @@ def test_derive_accepts_iterable_bindings_for_context_and_compose() -> None:
     consumer.effect(lambda: values.register(consumer.scope, "local"))
     assert provider.get("value") == "shared"
     assert values.resolve(provider.scope) == ("shared",)
-    for scope in (
-        values.derive(binding=iter((local, shared))),
-        Compose.derive_many(bindings={values: [local, shared]}),
-    ):
+    for route in (iter((local, shared)), [local, shared]):
+        scope = Scope()
+        values.bind(scope, route)
         assert values.resolve(scope) == ("local", "shared")
     root.dispose()
     assert values.resolve(scope) == ()
@@ -234,13 +233,14 @@ def test_compose_imports_are_read_fallbacks_and_repeated_identities_are_deduplic
 ):
     values = Compose(factory=ValueLayer, query=collect_values)
     a, b = Identity(), Identity()
-    parent = values.derive(binding=a)
-    provider = values.derive(binding=b)
+    parent = Scope()
+    values.bind(parent, a)
+    provider = Scope()
+    values.bind(provider, b)
     remove_a = values.register(parent, "a")
     remove_b = values.register(provider, "b")
-    reader = values.derive(
-        scope_parent=parent, binding=ScopeBinding((Identity(), b, a, b))
-    )
+    reader = parent.fork()
+    values.bind(reader, ScopeBinding((Identity(), b, a, b)))
     assert values.resolve(reader) == ("b", "a")
     assert values.resolve(reader, local=True) == ()
     remove_local = values.register(reader, "local")
@@ -255,16 +255,16 @@ def test_compose_imports_are_read_fallbacks_and_repeated_identities_are_deduplic
     assert not values._buckets
 
 
-def test_reordered_binding_cannot_replace_existing_binding() -> None:
+def test_reordered_binding_replaces_existing_binding() -> None:
     scope = Scope()
     a, b = Identity(), Identity()
     store = _ContextBinding()
     compose = Compose(factory=ValueLayer, query=collect_values)
-    for bind in (store.bind, compose._bind):
+    for bind in (store.bind, compose.bind):
         bind(scope, ScopeBinding((a, b)))
         bind(scope, ScopeBinding((a, b)))
-        with pytest.raises(ValueError, match="immutable"):
-            bind(scope, ScopeBinding((b, a)))
+        bind(scope, ScopeBinding((b, a)))
+    assert compose.binding(scope) == store.binding(scope) == ScopeBinding((b, a))
     store.clear()
 
 
@@ -355,7 +355,7 @@ def test_routes_match_reference_order_after_mutations(
     for i, owner in enumerate(owners):
         config = ScopeBinding((identities[i],))
         store.bind(owner, config)
-        compose._bind(owner, config)
+        compose.bind(owner, config)
         if i in present:
             store.set(owner, i)
             removers[i] = compose.register(owner, i)
@@ -364,7 +364,7 @@ def test_routes_match_reference_order_after_mutations(
         scope = Scope(parent=scope)
         config = ScopeBinding(tuple(identities[i] for i in route), blocked=barrier)
         store.bind(scope, config)
-        compose._bind(scope, config)
+        compose.bind(scope, config)
     assert scope is not None
 
     def expected():

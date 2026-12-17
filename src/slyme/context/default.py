@@ -117,9 +117,26 @@ INSPECTION_RAW_VALUE_TYPES_REF = Ref[Compose[TypeLayer[None], dict[type, None]]]
 )
 
 
-def _apply(ctx: Context) -> None:
-    # Root-only; derive creates children of existing Contexts, so default
-    # registrations never run ahead of a derived child's explicit Scope bindings.
+def _declare_defaults(ctx: Context) -> None:
+    ctx.declare(
+        {
+            "$": {
+                "tree": {
+                    "data": {"rules": Schema.leaf(mode="register")},
+                },
+                "eval": {"handlers": Schema.leaf(mode="register")},
+                "inspection": {
+                    "tree_rules": Schema.leaf(mode="register"),
+                    "interpreters": Schema.leaf(mode="register"),
+                    "type_names": Schema.leaf(mode="register"),
+                    "raw_value_types": Schema.leaf(mode="register"),
+                },
+            }
+        }
+    )
+
+
+def _install_defaults(ctx: Context) -> None:
     # Lazy imports avoid the Context/Node import cycle.
     from slyme.inspection.common import (
         KEY_INSPECTION_TREE_RULES,
@@ -139,22 +156,6 @@ def _apply(ctx: Context) -> None:
         CONTEXT_INSPECTION_TYPE_NAMES,
     )
 
-    ctx.declare(
-        {
-            "$": {
-                "tree": {
-                    "data": {"rules": Schema.leaf(mode="register")},
-                },
-                "eval": {"handlers": Schema.leaf(mode="register")},
-                "inspection": {
-                    "tree_rules": Schema.leaf(mode="register"),
-                    "interpreters": Schema.leaf(mode="register"),
-                    "type_names": Schema.leaf(mode="register"),
-                    "raw_value_types": Schema.leaf(mode="register"),
-                },
-            }
-        }
-    )
     data = Compose(factory=lambda _: TreeLayer(), query=TreeLayer.merge)
     evaluators: Compose[
         TypeLayer[BatchEvaluatorFunc], dict[type, BatchEvaluatorFunc]

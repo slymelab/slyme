@@ -208,7 +208,7 @@ assert {name: ctx.get(f"user.{name}") for name in ("name", "age")} == {
 }
 ```
 
-`Context(*, parent=None, scope=None, dispose_mode="sequential")` establishes ownership and visibility. A root creates its Schema and Store and installs independent framework configuration under `$`; a child shares its parent's Schema and Store without reinstalling defaults. `root` is a fixed field, pointing to itself for a root and to the same application root for every child. Context attribute bindings cannot be reassigned, while declared data remains mutable. Call `declare()` to add paths, then `set_many()` or `set()` to assign values. Every data access requires a declared path, including reads with a default and `exists()` checks. `set_many()` accepts only `assign` fields.
+`Context(*, parent=None, scope=None, bindings=None, dispose_mode="sequential")` establishes ownership and visibility. A root creates its Schema and Store and installs independent framework configuration under `$`; a child shares its parent's Schema and Store without reinstalling defaults. `root` is a fixed field, pointing to itself for a root and to the same application root for every child. Context attribute bindings cannot be reassigned, while declared data remains mutable. Call `declare()` to add paths, then `set_many()` or `set()` to assign values. Every data access requires a declared path, including reads with a default and `exists()` checks. `set_many()` accepts only `assign` fields.
 
 Applications can build a Schema before creating a Context and import it with `ctx.declare(schema)`, or declare a dict directly. Import copies the current definitions into the application's Schema with independent declaration ownership; later source-Schema additions or withdrawals do not propagate. Separate roots have independent schemas even when importing the same source. Existing forks see changes declared through any Context in their application immediately:
 
@@ -328,8 +328,8 @@ closes its owned children, not every Context that uses its Scope.
 - `ctx.fork()` creates an owned child sharing `ctx.scope`.
 - `ctx.fork(scope=scope)` selects an existing Scope.
 - `ctx.derive()` creates an owned child with a new Scope inheriting `ctx.scope`.
-- `ctx.derive(scope_parent=scope)` chooses another visibility parent.
-- `ctx.derive(scope_parent=None)` creates an independent Scope, with no inherited values
+- `ctx.fork(scope=scope.fork())` chooses another visibility parent.
+- `ctx.fork(scope=Scope())` creates an independent Scope, with no inherited values
   or framework defaults. Its lifecycle still belongs to `ctx`.
 
 `Scope(*, label=None, parent=None)` is immutable and has at most one parent.
@@ -364,8 +364,8 @@ The iterable is consumed once, stopping at the first blocked Identity.
 Construction removes repeated Identities in first-occurrence order and discards
 everything after the first blocked Identity. Bindings compare by this normalized
 sequence and their `blocked` flag; the original input sequence is not retained.
-`ScopeBinding()` creates one private, unblocked Identity. Bindings are immutable;
-public APIs install them only on new Scopes. A first write on an unbound Scope
+`ScopeBinding()` creates one private, unblocked Identity. The object is immutable,
+but a Scope can replace its binding. A first write on an unbound Scope
 creates a private binding. Reads do not create bindings or storage.
 
 Use `ctx.binding(ref, scope=None)` for a declared leaf (path or Ref) and
@@ -374,10 +374,18 @@ that exact Scope or `None`, without searching ancestors or creating storage.
 Context defaults to `ctx.scope` and always queries its own Store. A binding can
 exist before the first write or after the last value or layer has been removed.
 
-`ctx.derive(bindings={target: binding})` configures declared leaf paths or Refs;
+`ctx.bind({target: binding})` configures declared leaf paths or Refs;
 a Compose object as target configures its contribution layers without replacing
 the Context value. An Identity alone is shorthand for `ScopeBinding((identity,))`.
-Omitted bindings inherit normally. Each target has its own route, so two fields
+Omitted targets stay unchanged. Construction, `fork()` and `derive()` accept the
+same `bindings` mapping. A root declares framework paths, applies the bindings,
+then registers defaults at those Identities before the facet factory runs.
+`ctx.derive()` is shorthand for `ctx.fork(scope=ctx.scope.fork())`; use `fork()`
+for explicit Scopes. Binding is assignment: neither bind method returns a
+disposer. Use `ctx.bind({"x": None})` to remove a local
+binding and restore parent lookup. All Contexts sharing this Scope and Store see
+the change; disposing the caller does not undo it. Values do not move. A field
+releases an Identity's data when its last retaining Scope drops it. Each target has its own route, so two fields
 can deliberately use different precedence:
 
 ```python
@@ -395,8 +403,8 @@ mixin.set("settings.timeout", 45)
 timeout = root.binding("settings.timeout", mixin.scope)
 assert timeout is not None
 
-agent = feature.derive(
-    scope_parent=root.scope,
+agent = feature.fork(
+    scope=root.scope.fork(),
     bindings={
         "settings.mode": (Identity(), feature_id),
         "settings.timeout": (Identity(), timeout.identity),
@@ -525,7 +533,7 @@ tools = Compose(
 root.register("tools", tools)
 root.effect(lambda: tools.register(root.scope, "read"))
 
-agent = root.derive(scope_label="agent")
+agent = root.fork(scope=root.scope.fork(label="agent"))
 remove_agent = agent.effect(
     lambda: agent.get("tools").register(agent.scope, value="shell")
 )
@@ -548,7 +556,7 @@ Do not structurally mutate a Compose during query iteration. Snapshot selected h
 
 Each successful registration keeps a unique token and its contributing Scope alive until exact disposal. Compose returns a `once()` wrapper that removes its registration record, detaches the layer if this was its final registration, invokes the layer disposer, and releases the Scope. The layer disposer needs no separate `once()` wrapper. Layer cleanup depends on live registrations, not its size, computed result, or truthiness; `len(compose)` counts registrations. A rejected registration must leave layer data unchanged. Register through Compose, not directly on layers returned by queries. Layer registration and disposal must not explicitly reenter their Compose's mutations. Arbitrary layer changes are not transactionally rolled back. Cleanup failures propagate and are replayed by repeated disposer calls without retrying.
 
-`compose.derive(*, scope_label=None, scope_parent=None, binding=...)` creates a configured Scope for one Compose; `Compose.derive_many(*, scope_label=None, scope_parent=None, bindings=...)` configures several Composes on one new Scope. Both accept an optional parent and ScopeBinding, Identity, or Iterable[Identity] values, and create no lifecycle owner. Use `ctx.derive()` for owned children with mixed Context field and Compose bindings. An unbound Scope's first registration fixes a private unblocked binding. Withdrawal does not reset that configuration.
+`compose.bind(scope, binding)` replaces a local binding without creating a Context. Pass `None` to remove it. Existing registrations remain at their original Identity until their own disposers run. Use `ctx.bind(bindings)` to configure multiple Composes and fields together.
 
 `ctx.effect(lambda: ctx.get(ref).register(target_scope, value))` looks up the Compose using ctx.scope, selects the registration layer explicitly, and owns withdrawal even if target_scope is unrelated. The disposer retains its original Compose target if the Context leaf is replaced. Direct compose.register leaves ownership to its caller. A child Context can register a different Compose at the same Context path to obtain an independent collection.
 

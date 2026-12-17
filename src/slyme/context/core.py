@@ -13,7 +13,7 @@ from typing_extensions import TypeVar
 from slyme.execution import continuation, once
 
 from .compose import Compose
-from .default import _apply
+from .default import _declare_defaults, _install_defaults
 from .lifecycle import Lifecycle, _Cleanup, _Disposer, _Effect
 from .schema import (
     ContextKey,
@@ -24,7 +24,7 @@ from .schema import (
     Schema,
     _Declaration,
 )
-from .scope import Identity, Scope, ScopeBinding
+from .scope import Binding, Scope, ScopeBinding, normalize_binding
 from .store import _MISSING as _STORE_MISSING
 from .store import ContextStore
 
@@ -33,7 +33,7 @@ _T2 = TypeVar("_T2")
 _F = TypeVar("_F", default=Any, covariant=True)
 _Missing = Enum("_Missing", ["MARK"])
 _MISSING = _Missing.MARK
-_PreparedBindings = tuple[tuple[RefEntry[Any] | Compose[Any, Any], ScopeBinding], ...]
+Bindings = Mapping[ContextKey | Compose[Any, Any], Binding]
 
 
 @dataclass(frozen=True, repr=False, eq=False, init=False)
@@ -65,6 +65,7 @@ class Context(Generic[_F]):
         *,
         parent: None = None,
         scope: Scope | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential"] = "sequential",
         facet_factory: Callable[[Context[_F]], _F] | None = None,
     ) -> None: ...
@@ -74,18 +75,18 @@ class Context(Generic[_F]):
         *,
         parent: Context,
         scope: Scope | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential", "batch"] = "sequential",
         facet_factory: Callable[[Context[_F]], _F] | None = None,
-        _bindings: _PreparedBindings = (),
     ) -> None: ...
     def __init__(
         self,
         *,
         parent: Context | None = None,
         scope: Scope | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential", "batch"] = "sequential",
         facet_factory: Callable[[Context[_F]], _F] | None = None,
-        _bindings: _PreparedBindings = (),
     ) -> None:
         """Create a lifetime and data view, then construct the facet if supplied.
 
@@ -93,8 +94,8 @@ class Context(Generic[_F]):
         facet before returning. Prefer registering effects after construction;
         failure rollback cannot await asynchronous setup or cleanup.
         Roots require sequential disposal to preserve defaults during cleanup.
-        _bindings is internal to derive's new Scope initialization, not a public
-        parameter for binding or modifying existing Scopes.
+        Bindings apply after root path declaration but before default writes and
+        facet construction. A child shares the parent's Scope unless given one.
         """
         # Root defaults must outlive all child and user effect cleanup.
         if parent is None and dispose_mode != "sequential":
@@ -126,12 +127,11 @@ class Context(Generic[_F]):
         try:
             store.acquire_scope(self, bound_scope)
             if parent is None:
-                _apply(self)
-            for target, binding in _bindings:
-                if isinstance(target, Compose):
-                    target._bind(bound_scope, binding)
-                else:
-                    store.bind(bound_scope, target, binding)
+                _declare_defaults(self)
+            if bindings is not None:
+                self.bind(bindings)
+            if parent is None:
+                _install_defaults(self)
             object.__setattr__(
                 self,
                 "facet",
@@ -245,6 +245,7 @@ class Context(Generic[_F]):
         self,
         *,
         scope: Scope | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential", "batch"] = "sequential",
         facet_factory: Callable[[Context[_T]], _T],
     ) -> Context[_T]: ...
@@ -253,6 +254,7 @@ class Context(Generic[_F]):
         self,
         *,
         scope: Scope | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential", "batch"] = "sequential",
         facet_factory: None = None,
     ) -> Context: ...
@@ -260,6 +262,7 @@ class Context(Generic[_F]):
         self,
         *,
         scope: Scope | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential", "batch"] = "sequential",
         facet_factory: Callable[[Context], Any] | None = None,
     ) -> Context:
@@ -267,82 +270,47 @@ class Context(Generic[_F]):
         return Context(
             parent=self,
             scope=scope,
+            bindings=bindings,
             dispose_mode=dispose_mode,
             facet_factory=facet_factory,
         )
 
-    @overload
     def derive(
         self,
         *,
-        scope_label: object = None,
-        scope_parent: Scope | None | _Missing = _MISSING,
-        bindings: Mapping[
-            ContextKey | Compose[Any, Any], ScopeBinding | Identity | Iterable[Identity]
-        ]
-        | None = None,
+        bindings: Bindings | None = None,
         dispose_mode: Literal["sequential", "batch"] = "sequential",
-        facet_factory: Callable[[Context[_T]], _T],
-    ) -> Context[_T]: ...
-    @overload
-    def derive(
-        self,
-        *,
-        scope_label: object = None,
-        scope_parent: Scope | None | _Missing = _MISSING,
-        bindings: Mapping[
-            ContextKey | Compose[Any, Any], ScopeBinding | Identity | Iterable[Identity]
-        ]
-        | None = None,
-        dispose_mode: Literal["sequential", "batch"] = "sequential",
-        facet_factory: None = None,
-    ) -> Context: ...
-    def derive(
-        self,
-        *,
-        scope_label: object = None,
-        scope_parent: Scope | None | _Missing = _MISSING,
-        bindings: Mapping[
-            ContextKey | Compose[Any, Any], ScopeBinding | Identity | Iterable[Identity]
-        ]
-        | None = None,
-        dispose_mode: Literal["sequential", "batch"] = "sequential",
-        facet_factory: Callable[[Context], Any] | None = None,
-    ) -> Context:
-        """Create an owned child and one new Scope configured for all targets.
+        facet_factory: Callable[[Context[_T]], _T] | None = None,
+    ) -> Context[_T]:
+        """Fork a child with a fresh Scope inheriting this Context's Scope."""
+        return self.fork(
+            scope=self.scope.fork(),
+            bindings=bindings,
+            dispose_mode=dispose_mode,
+            facet_factory=facet_factory,
+        )
 
-        The parent Scope defaults to this Scope; scope_parent=None creates an
-        independent Scope without changing lifecycle ownership. Path keys configure
-        declared leaves; Compose keys configure contribution layers. An Identity
-        or iterable of Identities is shorthand for ScopeBinding(...). Writes target
-        the first Identity; reads follow the list, then the parent unless blocked.
-        Unselected targets inherit.
-        derive() is equivalent to fork(scope=self.scope.fork()). Disposal mode
-        defaults to sequential, independently of the parent Context.
-        The facet factory runs after all bindings are installed. Without a
-        factory, the child's facet is None, regardless of its parent's facet.
+    def bind(self, bindings: Bindings) -> None:
+        """Replace local bindings for the selected fields and Composes.
+
+        None removes a local binding. Unlisted targets are unchanged. Bindings
+        belong to the Scope, not to the lifetime of the Context making the edit.
+        Rebinding does not move existing values or registrations.
         """
         self._lifecycle.assert_active()
-        prepared = tuple(
-            (
-                target
-                if isinstance(target, Compose)
-                else self._schema.resolve_entry(target, role="leaf"),
-                binding if isinstance(binding, ScopeBinding) else ScopeBinding(binding),
+        prepared = {}
+        for key, binding in bindings.items():
+            target = (
+                key
+                if isinstance(key, Compose)
+                else self._schema.resolve_entry(key, role="leaf")
             )
-            for target, binding in (bindings or {}).items()
-        )
-
-        return Context(
-            parent=self,
-            scope=Scope(
-                label=scope_label,
-                parent=self.scope if scope_parent is _MISSING else scope_parent,
-            ),
-            dispose_mode=dispose_mode,
-            facet_factory=facet_factory,
-            _bindings=prepared,
-        )
+            prepared[target] = normalize_binding(binding)
+        for target, binding in prepared.items():
+            if isinstance(target, Compose):
+                target.bind(self.scope, binding)
+            else:
+                self._store.bind(self.scope, target, binding)
 
     def _entry_value(
         self,

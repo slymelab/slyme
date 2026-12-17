@@ -175,18 +175,23 @@ def test_registration_conflict_withdraws_batch_and_leaves_assignments_untouched(
     assert ctx.get("a") == "original" and not ctx.exists("fresh")
 
 
-def test_registration_group_is_visible_when_assignments_start(ctx):
+def test_assignments_see_installed_registrations_and_only_the_last_value(
+    ctx, monkeypatch
+):
     ctx.declare({"service": Schema.leaf(mode="register")})
     observed = []
+    set_many = Context.set_many
 
-    class ObserveService:
-        def __del__(self):
-            observed.append(ctx.get("service"))
+    def observe(self, updates):
+        observed.append((self.get("service"), list(updates.values())))
+        set_many(self, updates)
 
-    ctx.set("a", ObserveService())
-    task = node(lambda: [1, "installed"]).to(["a", "service"])
-    assert task(ctx) == [1, "installed"]
-    assert observed == ["installed"]
+    monkeypatch.setattr(Context, "set_many", observe)
+    result = [1, "installed", 2]
+    task = node(lambda: result).to(["a", "service", Ref("a")])
+    assert task(ctx) is result
+    assert observed == [("installed", [2])]
+    assert ctx.get("a") == 2
 
 
 def test_assignment_failure_does_not_roll_back_successful_registration_group(
@@ -207,20 +212,6 @@ def test_assignment_failure_does_not_roll_back_successful_registration_group(
     assert ctx.get("service") == "installed" and not ctx.exists("a")
     owner.dispose()
     assert not ctx.exists("service")
-
-
-def test_duplicate_assignment_destinations_keep_last_value(ctx):
-    observed = []
-
-    class ObserveAssignment:
-        def __del__(self):
-            observed.append(ctx.get("a"))
-
-    ctx.set("a", ObserveAssignment())
-    result = [1, 2]
-    assert node(lambda: result).to(["a", Ref("a")])(ctx) is result
-    assert ctx.get("a") == 2
-    assert observed == [2]
 
 
 def test_auto_partial_is_lazy_and_preserves_native_values_and_bindings(ctx):

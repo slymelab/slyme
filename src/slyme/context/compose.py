@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Generic, ParamSpec, Protocol, TypeVar, overload
 
 from slyme.execution import once
 
-from .scope import Identity, Scope, ScopeBinding, identities
+from .scope import Binding, Identity, Scope, ScopeBinding, identities, normalize_binding
 
 __all__ = [
     "Compose",
@@ -124,48 +124,17 @@ class Compose(Generic[_L, _R]):
         )
         self._buckets: dict[Identity, _Bucket[_L]] = {}
 
-    def derive(
-        self,
-        *,
-        scope_label: object = None,
-        scope_parent: Scope | None = None,
-        binding: ScopeBinding | Identity | Iterable[Identity],
-    ) -> Scope:
-        """Create a configured Scope without changing the parent or owning cleanup."""
-        return self.derive_many(
-            scope_label=scope_label, scope_parent=scope_parent, bindings={self: binding}
-        )
-
-    @staticmethod
-    def derive_many(
-        *,
-        scope_label: object = None,
-        scope_parent: Scope | None = None,
-        bindings: Mapping[
-            Compose[Any, Any], ScopeBinding | Identity | Iterable[Identity]
-        ],
-    ) -> Scope:
-        """Configure several Composes on one new Scope without lifecycle ownership."""
-        scope = Scope(label=scope_label, parent=scope_parent)
-        for compose, binding in bindings.items():
-            compose._bind(
-                scope,
-                binding if isinstance(binding, ScopeBinding) else ScopeBinding(binding),
-            )
-        return scope
-
     def binding(self, scope: Scope) -> ScopeBinding | None:
         """Return this Scope's own binding without inheriting or creating one."""
         return self._scope_bindings.get(scope)
 
-    def _bind(self, scope: Scope, binding: ScopeBinding) -> None:
-        previous = self._scope_bindings.get(scope)
-        if previous is None:
-            self._scope_bindings[scope] = binding
-        elif previous != binding:
-            raise ValueError(
-                "A Scope binding's identities and blocked policy are immutable."
-            )
+    def bind(self, scope: Scope, binding: Binding) -> None:
+        """Replace a Scope's binding, or remove it with None. Registrations stay put."""
+        selected = normalize_binding(binding)
+        if selected is None:
+            self._scope_bindings.pop(scope, None)
+        else:
+            self._scope_bindings[scope] = selected
 
     def register(
         self: Compose[ComposeLayer[_P], _R],
@@ -178,7 +147,7 @@ class Compose(Generic[_L, _R]):
 
         Disposers retain this Compose until called and replay a cleanup failure
         without retrying. Removing the last registration drops its layer;
-        immutable Scope bindings survive independently of layer contents.
+        Scope bindings are independent of layer contents.
         """
         binding = self._scope_bindings.get(scope)
         if binding is None:
@@ -210,7 +179,6 @@ class Compose(Generic[_L, _R]):
         bucket = self._buckets[identity]
         bucket.registrations.remove(registration)
         if not bucket.registrations:
-            # Detach before releasing payloads: finalizers may register a new layer.
             del self._buckets[identity]
         cleanup()
 

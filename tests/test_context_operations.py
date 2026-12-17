@@ -290,16 +290,10 @@ def test_shared_identity_has_one_registration_and_allows_reinstallation() -> Non
     root.dispose()
 
 
-def test_set_many_applies_assignments_in_order_after_a_reentrant_write() -> None:
-    schema = Schema({"a": Schema.leaf(), "b": Schema.leaf()})
+def test_set_many_replaces_existing_and_adds_new_assignments() -> None:
     ctx = Context()
-    ctx.declare(schema)
-
-    class WriteOnRelease:
-        def __del__(self) -> None:
-            ctx.set("b", "reentrant")
-
-    ctx.set("a", WriteOnRelease())
+    ctx.declare({"a": Schema.leaf(), "b": Schema.leaf()})
+    ctx.set("a", "previous")
     ctx.set_many({"a": "updated", "b": "requested"})
     assert ctx.to_dict() == {
         "$": ctx.get("$").to_dict(),
@@ -594,23 +588,18 @@ def test_fork_rejects_missing_paths_and_preserves_existing_bindings() -> None:
             bindings={
                 "a": ScopeBinding((shared_identity,), blocked=True),
                 "missing": ScopeBinding(blocked=True),
-            }
+            },
         )
     child = root.derive(
         bindings={
             "a": ScopeBinding((shared_identity,), blocked=True),
             "b": ScopeBinding((original_identity,), blocked=True),
-        }
+        },
     )
-    with pytest.raises(ValueError, match="immutable"):
-        root.derive(
-            bindings={
-                "b": ScopeBinding((original_identity,), blocked=True),
-                Ref("b"): ScopeBinding((shared_identity,), blocked=True),
-            }
-        )
+    child.bind({"b": original_identity, Ref("b"): shared_identity})
+    assert child.binding("b").identity is shared_identity
     sibling = root.derive(
-        bindings={"a": ScopeBinding((shared_identity,), blocked=False)}
+        bindings={"a": ScopeBinding((shared_identity,), blocked=False)},
     )
     child.set("a", "retained")
     assert sibling.get("a") == "retained"

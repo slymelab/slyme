@@ -139,6 +139,9 @@ release held work even if an assertion fails.
 - `ctx.fork()` creates an owned child sharing the same visibility Scope;
   `ctx.derive()` also creates a new Scope for local overrides. Dispose children
   in `finally`. Declared fields inherit values unless a visibility barrier stops them.
+- Construction, `fork()` and `derive()` apply `bindings` before facet setup. Use `ctx.bind(bindings)`
+  or `compose.bind(scope, binding)` to replace a route; `None` removes it. A shared
+  Scope sees the change immediately, without moving values or registrations.
 - Stop and join application tasks **before** disposing resources they use.
   Context owns effects and child Contexts, not arbitrary running tasks.
 - `auto(child_node)` uses a temporary derived Context and disposes it before

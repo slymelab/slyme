@@ -199,7 +199,7 @@ assert {name: ctx.get(f"user.{name}") for name in ("name", "age")} == {
 }
 ```
 
-`Context(*, parent=None, scope=None, dispose_mode="sequential")` 建立归属和可见性。根创建自己的 Schema 和 Store，并在 `$` 下安装独立的框架配置；子级共享 parent 的 Schema 和 Store，不重复安装默认配置。`root` 是固定字段：根指向自身，子级指向同一个应用根。Context 的属性绑定不可重赋值，但声明的数据仍可修改。创建后通过 `declare()` 声明路径，再用 `set_many()` 或 `set()` 赋值。所有数据访问都要求路径已声明，包括带 default 的读取和 `exists()` 检查。`set_many()` 只接受 `assign` 字段。
+`Context(*, parent=None, scope=None, bindings=None, dispose_mode="sequential")` 建立归属和可见性。根创建自己的 Schema 和 Store，并在 `$` 下安装独立的框架配置；子级共享 parent 的 Schema 和 Store，不重复安装默认配置。`root` 是固定字段：根指向自身，子级指向同一个应用根。Context 的属性绑定不可重赋值，但声明的数据仍可修改。创建后通过 `declare()` 声明路径，再用 `set_many()` 或 `set()` 赋值。所有数据访问都要求路径已声明，包括带 default 的读取和 `exists()` 检查。`set_many()` 只接受 `assign` 字段。
 
 应用既可以预先构建 Schema，再通过 `ctx.declare(schema)` 导入，也可以直接声明 dict。导入会把当前定义复制到应用自己的 Schema，声明所有权独立；源 Schema 后续的新增或撤销不会自动传播。即使导入同一个源，不同根的 Schema 仍相互独立。同一应用的 Context 所声明的变动，已有 fork 会立即看到：
 
@@ -315,8 +315,8 @@ Context 的 parent 决定生命周期归属以及共享的 Schema 和 Store；Sc
 - `ctx.fork()` 创建共享 `ctx.scope` 的生命周期子级。
 - `ctx.fork(scope=scope)` 选择已有 Scope。
 - `ctx.derive()` 创建生命周期子级及继承 `ctx.scope` 的新 Scope。
-- `ctx.derive(scope_parent=scope)` 选择其他可见性父级。
-- `ctx.derive(scope_parent=None)` 创建独立 Scope，不继承值或框架默认配置；生命周期仍由 `ctx` 管理。
+- `ctx.fork(scope=scope.fork())` 选择其他可见性父级。
+- `ctx.fork(scope=Scope())` 创建独立 Scope，不继承值或框架默认配置；生命周期仍由 `ctx` 管理。
 
 `Scope(*, label=None, parent=None)` 不可变，最多有一个 parent。
 `scope.fork(label=...)` 创建子级。`scope.find(label)` 从当前 Scope 向根查找，
@@ -344,8 +344,7 @@ Context 的 parent 决定生命周期归属以及共享的 Schema 和 Store；Sc
 `binding.identities` 始终为元组，`binding.identity` 是其中的写入目标。
 构造时按 Identity 对象身份保序去重，并丢弃第一个 blocked Identity 之后的部分。
 绑定按规范化后的序列及自身的 `blocked` 标记比较，不额外保留原始输入序列。
-`ScopeBinding()` 默认创建一个私有、不阻断的 Identity。绑定不可变，公开 API 只在新 Scope
-上安装配置。未绑定 Scope 的首次写入会建立私有绑定；读取不创建绑定或存储。
+`ScopeBinding()` 默认创建一个私有、不阻断的 Identity。ScopeBinding 对象不可变，但可以替换 Scope 上的绑定。未绑定 Scope 的首次写入会建立私有绑定；读取不创建绑定或存储。
 
 用 `ctx.binding(ref, scope=None)` 查询已声明叶子字段（路径或 Ref）的绑定，
 用 `compose.binding(scope)` 查询 Compose 的绑定。两者只返回指定 Scope
@@ -353,9 +352,15 @@ Context 的 parent 决定生命周期归属以及共享的 Schema 和 Store；Sc
 Context 默认使用 `ctx.scope`，始终查询自己的 Store。绑定可以在首次写入前就已存在，
 也可以在最后一个值或 Layer 被移除后保留。
 
-`ctx.derive(bindings={target: binding})` 的 target 可以是已声明的叶子路径或 Ref；
+`ctx.bind({target: binding})` 的 target 可以是已声明的叶子路径或 Ref；
 使用 Compose 对象作为 target 时，配置其贡献层，不替换 Context 中的值。
-直接传 Identity 等价于 `ScopeBinding((identity,))`。未指定的目标正常继承。
+直接传 Identity 等价于 `ScopeBinding((identity,))`。未指定的目标保持不变。
+构造 Context、调用 `fork()` 或 `derive()` 都可以传入 `bindings`。
+根 Context 先声明框架路径，再应用绑定，然后写入默认值，最后创建 facet。
+`ctx.derive()` 等价于 `ctx.fork(scope=ctx.scope.fork())`。要指定 Scope，请用 `fork()`。
+两种 `bind` 都是赋值操作，不返回撤销函数。
+`ctx.bind({"x": None})` 移除本地绑定，恢复父级查找。共享该 Scope 的 Context 都会看到修改，
+释放调用方不会撤销修改。旧值不迁移；最后一个保留该 Identity 的 Scope 释放它时，数据随之释放。
 每个目标使用独立的列表，因此不同字段可以明确选择不同的优先级：
 
 ```python
@@ -373,8 +378,8 @@ mixin.set("settings.timeout", 45)
 timeout = root.binding("settings.timeout", mixin.scope)
 assert timeout is not None
 
-agent = feature.derive(
-    scope_parent=root.scope,
+agent = feature.fork(
+    scope=root.scope.fork(),
     bindings={
         "settings.mode": (Identity(), feature_id),
         "settings.timeout": (Identity(), timeout.identity),
@@ -498,7 +503,7 @@ tools = Compose(
 root.register("tools", tools)
 root.effect(lambda: tools.register(root.scope, "read"))
 
-agent = root.derive(scope_label="agent")
+agent = root.fork(scope=root.scope.fork(label="agent"))
 remove_agent = agent.effect(
     lambda: agent.get("tools").register(agent.scope, value="shell")
 )
@@ -521,7 +526,7 @@ root.dispose()
 
 每次成功登记都保留唯一 token 和贡献来源 Scope，直到精确撤销。Compose 返回 `once()` 包装的 disposer，负责移除登记记录，在最终登记退出时移除层，调用 Layer disposer，最后释放 Scope。Layer disposer 不需要另行包装 `once()`。层的清理依据是登记存活状态，而不是层的大小、计算结果或真假值；`len(compose)` 返回活跃登记数量。拒绝登记时必须保持层数据不变。登记应通过 Compose，不要直接调用查询返回的 Layer 的 register。Layer 登记和撤销不得显式重入所属 Compose 的修改操作，框架不对任意层内修改提供事务回滚。清理失败会抛给调用方；重复调用 disposer 重现同一错误，但不重试清理。
 
-`compose.derive(*, scope_label=None, scope_parent=None, binding=...)` 为一个 Compose 创建配置好的 Scope；`Compose.derive_many(*, scope_label=None, scope_parent=None, bindings=...)` 在一个新 Scope 上配置多个 Compose。两者均接受可选 scope_parent、ScopeBinding、Identity 或 Iterable[Identity]，且不创建生命周期所有者。使用 `ctx.derive()` 创建受拥有的子 Context，同时配置 Context 字段和 Compose 绑定。未绑定的 Scope 首次登记时固定为私有、未阻断的绑定；撤销不会重置该配置。
+`compose.bind(scope, binding)` 直接替换指定 Scope 的绑定，传入 `None` 移除绑定。已有注册仍归原 Identity；撤销只清理原注册。要同时配置多个 Compose 和字段，请使用 `ctx.bind(bindings)`。
 
 `ctx.effect(lambda: ctx.get(ref).register(target_scope, value))` 通过 ctx.scope 获取 Compose，显式选择登记层，并负责撤销，即使 target_scope 与它无关。Context 叶子被替换后，disposer 仍指向原 Compose。直接调用 compose.register 时由调用方负责所有权。子 Context 可以在相同路径登记另一个 Compose，获得独立集合。
 

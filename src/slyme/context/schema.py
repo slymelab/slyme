@@ -331,7 +331,7 @@ class Schema:
             if parent:
                 break
         del self._entries[entry.ref.path]
-        for store in tuple(self._stores):
+        for store in self._stores:
             store.delete_entry(entry)
 
     @property

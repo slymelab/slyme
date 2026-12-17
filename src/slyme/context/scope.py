@@ -63,6 +63,15 @@ class ScopeBinding:
         object.__setattr__(self, "blocked", blocked)
 
 
+Binding = ScopeBinding | Identity | Iterable[Identity] | None
+
+
+def normalize_binding(binding: Binding) -> ScopeBinding | None:
+    if binding is None or isinstance(binding, ScopeBinding):
+        return binding
+    return ScopeBinding(binding)
+
+
 @dataclass(frozen=True, eq=False, repr=False, kw_only=True)
 class Scope:
     """An immutable visibility scope with one optional parent."""

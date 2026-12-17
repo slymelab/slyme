@@ -18,7 +18,7 @@ Slyme uses one live `Node` graph rather than separate definition and execution t
 
 `Context[A]` associates one business object with a Context through the ordinary read-only `facet: A` attribute. Bare `Context` and construction without a factory default to `Context[Any]`; an explicit `Context[None]` is available but not required. The facet's contents may be mutable. The framework does not require a base class or protocol, proxy facet methods, or automatically call its setup or disposal methods.
 
-`Context()`, `fork()`, and `derive()` accept `facet_factory(ctx)`. Each factory runs once and synchronously receives the new Context after its ownership, Scope viewers, root defaults, and any derive bindings are ready. The result is stored unchanged; factory results are not awaited. The facet is unavailable until the factory returns, and the factory itself is not retained. Prefer registering effects after construction. Effect registration inside factories is not prohibited or specially checked, but a factory failure cannot rely on synchronous construction rollback to await asynchronous setup or cleanup.
+`Context()`, `fork()`, and `derive()` accept `facet_factory(ctx)`. Each factory runs once and synchronously receives the new Context after its ownership, Scope viewers, explicit bindings, and root defaults are ready. The result is stored unchanged; factory results are not awaited. The facet is unavailable until the factory returns, and the factory itself is not retained. Prefer registering effects after construction. Effect registration inside factories is not prohibited or specially checked, but a factory failure cannot rely on synchronous construction rollback to await asynchronous setup or cleanup.
 
 ```python
 from slyme.context import Context

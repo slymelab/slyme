@@ -714,9 +714,16 @@ def test_context_creation_is_separate_from_declaration_and_assignment() -> None:
         for name, parameter in inspect.signature(Context).parameters.items()
         if not name.startswith("_")
     }
-    assert tuple(parameters) == ("parent", "scope", "dispose_mode", "facet_factory")
+    assert tuple(parameters) == (
+        "parent",
+        "scope",
+        "bindings",
+        "dispose_mode",
+        "facet_factory",
+    )
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in parameters.values())
     assert parameters["parent"].default is parameters["scope"].default is None
+    assert parameters["bindings"].default is None
     assert parameters["dispose_mode"].default == "sequential"
     assert parameters["facet_factory"].default is None
     ctx = Context()

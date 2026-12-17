@@ -18,7 +18,7 @@ Lifecycle 状态依次为 `ACTIVE → DISPOSE_PENDING → DISPOSING → DISPOSED
 
 `Context[A]` 通过普通只读属性 `facet: A` 关联一个业务对象。不标注泛型的 `Context` 和未提供工厂的创建调用默认使用 `Context[Any]`；可以显式写 `Context[None]`，但并不强制。facet 对象自身的内容可以变化。框架不要求基类或协议，不代理 facet 方法，也不自动调用其 setup 或释放方法。
 
-`Context()`、`fork()` 和 `derive()` 接受 `facet_factory(ctx)`。工厂同步执行一次，收到的新 Context 已建立归属、Scope viewer、根默认配置以及 derive 的所有 bindings。返回值原样保存，不会自动 await。工厂返回前不可访问 facet，框架不保留工厂本身。建议在构造完成后注册 effect。工厂内注册 effect 不会被禁止或特殊检查，但工厂失败时，不能依赖同步构造回滚来等待异步 setup 或 cleanup。
+`Context()`、`fork()` 和 `derive()` 接受 `facet_factory(ctx)`。工厂同步执行一次，收到的新 Context 已建立归属、Scope viewer、显式绑定及根默认配置。返回值原样保存，不会自动 await。工厂返回前不可访问 facet，框架不保留工厂本身。建议在构造完成后注册 effect。工厂内注册 effect 不会被禁止或特殊检查，但工厂失败时，不能依赖同步构造回滚来等待异步 setup 或 cleanup。
 
 ```python
 from slyme.context import Context

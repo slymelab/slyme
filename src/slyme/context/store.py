@@ -29,6 +29,10 @@ class _IdentityData:
     token: object | None = None
     scopes: set[Scope] = field(default_factory=set)
 
+    def clear(self) -> None:
+        self.token = None
+        self.value = _MISSING
+
 
 @dataclass(slots=True)
 class _ScopeUsage:
@@ -100,11 +104,6 @@ class _ContextBinding:
                 return data.value
         return _MISSING
 
-    def matches(self, scope: Scope, *, token: object | None) -> bool:
-        """Check that a local value exists and its token matches by identity."""
-        data = self._get_data(scope)
-        return data is not None and data.value is not _MISSING and data.token is token
-
     def set(self, scope: Scope, value: Any, *, token: object | None = None) -> None:
         """Write freely when unprotected; otherwise require the stored token."""
         data = self._ensure_data(scope, local=True)
@@ -119,35 +118,40 @@ class _ContextBinding:
         if data is not None:
             if data.token is not None and data.token is not token:
                 raise ValueError("Context value token does not match.")
-            # Release ownership before dropping a value that may reenter in __del__.
-            data.token = None
-            data.value = _MISSING
+            data.clear()
 
-    def bind(self, scope: Scope, binding: ScopeBinding) -> None:
-        """Fix local lookup policy and retain its reachable identities."""
+    def withdraw(self, identity: Identity, token: object) -> None:
+        """Remove only the original registration, even after its writer rebinds."""
+        data = self._data.get(identity)
+        if data is not None and data.token is token:
+            data.clear()
+
+    def bind(self, scope: Scope, binding: ScopeBinding | None) -> None:
         previous = self._scope_bindings.get(scope)
-        if previous is None:
+        if binding is None:
+            self._scope_bindings.pop(scope, None)
+        else:
             self._scope_bindings[scope] = binding
-        elif previous != binding:
-            raise ValueError(
-                "A Scope binding's identities and blocked policy are immutable."
-            )
-        self._ensure_data(scope, local=False)
+            self._ensure_data(scope, local=False)
+        if previous is not None:
+            removed = set(previous.identities)
+            if binding is not None:
+                removed.difference_update(binding.identities)
+            self._release(scope, removed)
 
     def release_scope(self, scope: Scope) -> None:
         """Release data after its last retaining Scope, keeping binding policy."""
         binding = self._scope_bindings.get(scope)
-        if binding is None:
-            return
-        # Defer reference release so __del__ cannot reenter partially cleared state.
-        retired = []
-        for identity in binding.identities:
+        if binding is not None:
+            self._release(scope, binding.identities)
+
+    def _release(self, scope: Scope, removed: Iterable[Identity]) -> None:
+        for identity in removed:
             data = self._data.get(identity)
             if data is not None:
                 data.scopes.discard(scope)
                 if not data.scopes:
-                    retired.append(self._data.pop(identity))
-        retired.clear()
+                    del self._data[identity]
 
     def clear(self) -> None:
         """Clear values and saved identities."""
@@ -377,13 +381,13 @@ class ContextStore:
             )
         token = object()
         binding.set(scope, value, token=token)
+        identity = cast(ScopeBinding, binding.binding(scope)).identity
 
         @once
         def dispose() -> None:
             nonlocal binding
             try:
-                if cast(_ContextBinding, binding).matches(scope, token=token):
-                    cast(_ContextBinding, binding).delete(scope, token=token)
+                cast(_ContextBinding, binding).withdraw(identity, token)
             finally:
                 binding = None
 
@@ -421,10 +425,13 @@ class ContextStore:
         return dispose
 
     def bind(
-        self,
-        scope: Scope,
-        entry: RefEntry[Any],
-        binding: ScopeBinding,
+        self, scope: Scope, entry: RefEntry[Any], binding: ScopeBinding | None
     ) -> None:
-        """Fix one leaf's identity and fallback policy at this Scope."""
-        self._writable_binding(scope, entry).bind(scope, binding)
+        """Replace or remove a leaf's local binding."""
+        if binding is not None:
+            self._writable_binding(scope, entry).bind(scope, binding)
+        else:
+            self._scope_usages[scope].entries.discard(entry)
+            field = self._data.get(entry)
+            if field is not None:
+                field.bind(scope, None)

@@ -45,42 +45,33 @@ def test_binding_policy_survives_payload_cleanup(blocked: bool) -> None:
     identity = Identity()
     config = ScopeBinding((identity,), blocked=blocked)
     child = root.derive(bindings={"value": config})
-    store = root._store
-    entry = root.resolve_entry("value")
     child.set("value", "value")
     child.delete("value")
-    for ctx in (child, root.fork(scope=child.scope)):
-        store.bind(ctx.scope, entry, config)
-        store.bind(ctx.scope, entry, ScopeBinding((identity,), blocked=blocked))
-        with pytest.raises(ValueError, match="immutable"):
-            store.bind(ctx.scope, entry, ScopeBinding((Identity(),), blocked=blocked))
-        with pytest.raises(ValueError, match="immutable"):
-            store.bind(ctx.scope, entry, ScopeBinding((identity,), blocked=not blocked))
-        ctx.dispose()
+    assert child.binding("value") is config
+    child.dispose()
     restored = root.fork(scope=child.scope)
-    store.bind(restored.scope, entry, config)
-    with pytest.raises(ValueError, match="immutable"):
-        store.bind(
-            restored.scope, entry, ScopeBinding((identity,), blocked=not blocked)
-        )
+    assert restored.binding("value") is config
+    restored.bind({"value": ScopeBinding(identity, blocked=not blocked)})
+    assert restored.binding("value").blocked is not blocked
     root.dispose()
 
 
-def test_implicit_first_write_also_fixes_binding_policy() -> None:
+def test_implicit_first_write_allows_explicit_rebinding() -> None:
     root = Context()
     root.declare({"value": Schema.leaf()})
     root.set("value", 1)
-    with pytest.raises(ValueError, match="immutable"):
-        root._store.bind(
-            root.scope,
-            root.resolve_entry("value", role="leaf"),
-            ScopeBinding(blocked=True),
-        )
-    values = Compose(factory=ValueLayer, query=collect_values)
-    remove = values.register(root.scope, 1)
-    remove()
-    with pytest.raises(ValueError, match="immutable"):
-        values._bind(root.scope, ScopeBinding(blocked=True))
+    old = root.binding("value").identity
+    root.bind({"value": [Identity(), old]})
+    assert root.get("value") == 1
+    assert not root.exists("value", local=True)
+    root.set("value", 2)
+    new = root.binding("value").identity
+    root.bind({"value": [old, new]})
+    assert root.get("value") == 1
+    root.bind({"value": new})
+    assert root.get("value") == 2
+    root.bind({"value": old})
+    assert not root.exists("value")
     root.dispose()
 
 
@@ -105,10 +96,10 @@ def test_compose_barriers_survive_empty_buckets(level: str) -> None:
     values = Compose(factory=ValueLayer, query=collect_values)
     values.register(root, "parent")
     config = ScopeBinding((identity,), blocked=level == "scope")
-    left = values.derive(scope_parent=root, binding=config)
-    right = values.derive(
-        scope_parent=root, binding=ScopeBinding((identity,), blocked=False)
-    )
+    left = root.fork()
+    values.bind(left, config)
+    right = root.fork()
+    values.bind(right, ScopeBinding((identity,), blocked=False))
     assert identity not in values._buckets
     assert values.resolve(left) == ()
     expected = ("parent",) if level == "scope" else ()
@@ -120,23 +111,20 @@ def test_compose_barriers_survive_empty_buckets(level: str) -> None:
     assert identity not in values._buckets
     assert values.resolve(left) == ()
     assert values.resolve(right) == expected
-    values._bind(left, config)
-    with pytest.raises(ValueError, match="immutable"):
-        values._bind(left, ScopeBinding((identity,), blocked=level != "scope"))
-    with pytest.raises(ValueError, match="immutable"):
-        values._bind(left, ScopeBinding((Identity(),), blocked=level == "scope"))
+    values.bind(left, ScopeBinding(identity, blocked=False))
+    assert values.resolve(left) == expected
+    values.bind(left, None)
+    assert values.resolve(left) == ("parent",)
 
 
 def test_compose_deduplicates_shared_data_but_still_checks_each_scope_barrier() -> None:
     root = Scope()
     identity = Identity()
     values = Compose(factory=ValueLayer, query=collect_values)
-    right = values.derive(
-        scope_parent=root, binding=ScopeBinding((identity,), blocked=True)
-    )
-    left = values.derive(
-        scope_parent=right, binding=ScopeBinding((identity,), blocked=False)
-    )
+    right = root.fork()
+    values.bind(right, ScopeBinding((identity,), blocked=True))
+    left = right.fork()
+    values.bind(left, ScopeBinding((identity,), blocked=False))
     child = left.fork()
     values.register(root, "parent")
     remove = values.register(left, "shared")
@@ -156,9 +144,11 @@ def test_identity_configuration_is_shared_but_data_is_container_local() -> None:
     left_root, right_root = Context(scope=scope), Context(scope=scope)
     left_root.declare({"value": Schema.leaf()})
     right_root.declare({"value": Schema.leaf()})
-    left = left_root.derive(bindings={"value": ScopeBinding((identity,), blocked=True)})
+    left = left_root.derive(
+        bindings={"value": ScopeBinding((identity,), blocked=True)},
+    )
     right = right_root.derive(
-        bindings={"value": ScopeBinding((identity,), blocked=True)}
+        bindings={"value": ScopeBinding((identity,), blocked=True)},
     )
     left.set("value", "left")
     assert not right.exists("value")
@@ -166,12 +156,10 @@ def test_identity_configuration_is_shared_but_data_is_container_local() -> None:
         Compose(factory=ValueLayer, query=collect_values),
         Compose(factory=ValueLayer, query=collect_values),
     )
-    first_scope = first.derive(
-        scope_parent=scope, binding=ScopeBinding((identity,), blocked=True)
-    )
-    second_scope = second.derive(
-        scope_parent=scope, binding=ScopeBinding((identity,), blocked=True)
-    )
+    first_scope = scope.fork()
+    first.bind(first_scope, ScopeBinding((identity,), blocked=True))
+    second_scope = scope.fork()
+    second.bind(second_scope, ScopeBinding((identity,), blocked=True))
     first.register(first_scope, "first")
     assert second.resolve(second_scope) == ()
     left_root.dispose()

@@ -639,54 +639,101 @@ async def test_failed_root_cleanup_removes_schema_registration(
     assert not schema._stores
 
 
-def test_schema_withdrawal_allows_stores_to_unregister_during_cleanup() -> None:
+def test_withdrawal_clears_all_stores_before_path_reuse() -> None:
     schema = Schema()
     withdraw = schema.declare({"value": Schema.leaf()})
-    left = ContextStore(schema)
-    right = ContextStore(schema)
-    left_scope, right_scope = Scope(), Scope()
-    left_viewer, right_viewer = object(), object()
-    left.acquire_scope(left_viewer, left_scope)
-    right.acquire_scope(right_viewer, right_scope)
-
-    class Payload:
-        def __del__(self):
-            left.release_scope(left_viewer, left_scope)
-            right.release_scope(right_viewer, right_scope)
-            left.dispose()
-            right.dispose()
-
-    left.set(left_scope, schema.resolve_entry("value"), Payload())
-    right.set(right_scope, schema.resolve_entry("value"), "right")
+    old = schema.resolve_entry("value")
+    scope = Scope()
+    viewer = object()
+    stores = [ContextStore(schema), ContextStore(schema)]
+    for store in stores:
+        store.acquire_scope(viewer, scope)
+        store.set(scope, old, "old")
     withdraw()
+    schema.declare({"value": Schema.leaf()})
+    new = schema.resolve_entry("value")
+    for store in stores:
+        assert not store.exists(scope, new)
+        store.set(scope, new, "new")
+        assert store._scope_usages[scope].entries == {new}
+        assert store.get(scope, new) == "new"
+        store.release_scope(viewer, scope)
+        store.dispose()
     assert not schema._stores
-    assert not left._data and not right._data
 
 
-def test_withdrawal_preserves_other_store_reentrant_redeclaration() -> None:
-    schema = Schema()
-    withdraw = schema.declare({"value": Schema.leaf()})
-    left = ContextStore(schema)
-    right = ContextStore(schema)
-    left_scope, right_scope = Scope(), Scope()
-    left_viewer, right_viewer = object(), object()
-    left.acquire_scope(left_viewer, left_scope)
-    right.acquire_scope(right_viewer, right_scope)
-    right.set(right_scope, schema.resolve_entry("value"), "old")
+def test_bind_changes_shared_scope_without_moving_ownership() -> None:
+    root = Context()
+    root.declare({"x": Schema.leaf(), "y": Schema.leaf()})
+    root.set_many({"x": "parent", "y": "other"})
+    reader = root.derive()
+    writer = reader.fork(bindings={"x": ScopeBinding(blocked=True)})
+    assert not reader.exists("x")
+    assert writer.bind({"x": None}) is None
+    assert reader.binding("x") is None
+    assert reader.get("x") == "parent"
+    assert reader.get("y") == "other"
+    writer.bind({"x": ScopeBinding(blocked=True)})
+    writer.dispose()
+    assert not reader.exists("x")
+    with pytest.raises(RuntimeError, match="disposed"):
+        assert writer.bind({"x": None}) is None
+    root.dispose()
 
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_rebinding_preserves_exact_registration_cleanup(retain: bool) -> None:
+    root = Context()
+    root.declare({"service": Schema.leaf(mode="register")})
+    old = Identity()
+    root.bind({"service": old})
+    remove = root.register("service", "old")
+    if retain:
+        reader = root.fork(scope=Scope(), bindings={"service": old})
+    root.bind({"service": Identity()})
+    if retain:
+        assert reader.get("service") == "old"
+    else:
+        root.bind({"service": old})
+        assert not root.exists("service")
+    root.register("service", "new")
+    remove()
+    assert root.get("service") == "new"
+    if retain:
+        assert not reader.exists("service")
+    root.dispose()
+
+
+def test_bind_preflights_inputs_without_losing_old_values() -> None:
+    root = Context()
+    root.declare({"x": Schema.leaf()})
+    root.set("x", 1)
+    with pytest.raises(ContextPathError):
+        root.bind({"x": Identity(), "missing": None})
+    with pytest.raises(ValueError, match="writable Identity"):
+        root.bind({"x": Identity(), ref("x"): []})
+    assert root.get("x") == 1
+    root.dispose()
+
+
+def test_rebinding_releases_values_only_after_the_last_scope_leaves() -> None:
     class Payload:
-        def __del__(self):
-            schema.declare({"value": Schema.leaf()})
-            right.set(right_scope, schema.resolve_entry("value"), "new")
+        pass
 
-    left.set(left_scope, schema.resolve_entry("value"), Payload())
-    withdraw()
-    entry = schema.resolve_entry("value")
-    assert right.get(right_scope, entry) == "new"
-    assert right._scope_usages[right_scope].entries == {entry}
-    right.delete(right_scope, schema.resolve_entry(""))
-    assert not right.exists(right_scope, entry)
-    left.release_scope(left_viewer, left_scope)
-    right.release_scope(right_viewer, right_scope)
-    left.dispose()
-    right.dispose()
+    root = Context()
+    root.declare({"x": Schema.leaf(), "y": Schema.leaf()})
+    shared = Identity()
+    root.bind({"x": shared})
+    reader = root.derive(bindings={"x": shared})
+    x, y = Payload(), Payload()
+    x_ref, y_ref = weakref.ref(x), weakref.ref(y)
+    root.set_many({"x": x, "y": y})
+    del x, y
+    root.bind({"x": None, "y": Identity()})
+    gc.collect()
+    assert y_ref() is None
+    assert reader.get("x", local=True) is x_ref()
+    reader.bind({"x": None})
+    gc.collect()
+    assert x_ref() is None
+    root.dispose()
