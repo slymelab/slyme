@@ -28,7 +28,7 @@ Slyme requires **Python 3.9+**. You can install it directly via pip:
 
 ```bash
 pip install slyme
-````
+```
 
 *(Note: Slyme is extremely lightweight and its only main dependency is `typing_extensions`.)*
 
@@ -114,3 +114,5 @@ To dive deeper into Slyme's architecture, including Context management, dependen
 ## License
 
 This project is licensed under the Apache-2.0 License.
+
+<sub>README edits by <a href="https://github.com/HAPPYPMN">@HAPPYPMN</a>.</sub>
