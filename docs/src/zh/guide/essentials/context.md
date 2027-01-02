@@ -205,10 +205,10 @@ root.dispose()
 
 ### 框架配置
 
-`context/default.py` 在根 Context 安装用于 Tree 遍历、求值和自省的 register 模式 Compose。直接用 `ctx.get("$.tree.data.rules")` 和 `ctx.get("$.eval.handlers")` 访问遍历与求值配置；`$.inspection.tree_rules` 见[自省](../slyme-in-depth/inspection.md)。这些值及其默认贡献由根生命周期管理，不存在可变的进程级 registry。
+`context/default.py` 在根 Context 安装用于 Tree 遍历、求值和自省的 register 模式的 `ScopedCompose`。直接用 `ctx.get("$.tree.data.rules")` 和 `ctx.get("$.eval.handlers")` 访问遍历与求值配置；`$.inspection.tree_rules` 见[自省](../slyme-in-depth/inspection.md)。这些值及其默认贡献由根生命周期管理，不存在可变的进程级 registry。
 
 这三个内置路径使用 `leaf(mode="register", scoped=False)`。隔离贡献时应保留
-Compose 实例。用 `child = ctx.derive()` 创建子级，再调用
+`ScopedCompose` 实例。用 `child = ctx.derive()` 创建子级，再调用
 `ctx.get(path).bind(child.scope, ScopeBinding(blocked=True))`，不要绑定路径本身。详见 [Tree 规则](../slyme-in-depth/tree-in-slyme.md)。
 
 ### 根 container
@@ -280,7 +280,7 @@ Context 的 parent 决定生命周期归属以及共享的存储区；Scope 的 
 
 ### 显式存储路由
 
-`Identity(label=None, blocked=False)` 标识一个 Context 字段或一个 Compose 内的存储槽。
+`Identity(label=None, blocked=False)` 标识一个分层字段或一个 `ScopedCompose` 内的存储槽。
 共享要求同一个 Identity 对象，而非相同 label。
 `ScopeBinding(identities=(...), blocked=False)` 为目标指定有序、非空的 Identity tuple：
 
@@ -301,13 +301,17 @@ Context 的 parent 决定生命周期归属以及共享的存储区；Scope 的 
 `ScopeBinding()` 默认创建一个私有、不阻断的 Identity。ScopeBinding 对象不可变，但可以替换 Scope 上的绑定。未绑定 Scope 的首次写入会建立私有绑定；读取不创建绑定或存储。
 
 用 `ctx.binding(path, scope=None)` 查询已声明叶子字段（路径）的绑定，
-用 `compose.binding(scope)` 查询 Compose 的绑定。两者只返回指定 Scope
+用 `compose.binding(scope)` 查询 `ScopedCompose` 的绑定。两者只返回指定 Scope
 自身的不可变绑定；未绑定时返回 `None`，不向祖先查找，也不创建存储。
 Context 默认使用 `ctx.scope`，始终查询自己的存储区。绑定可以在首次写入前就已存在，
 也可以在最后一个值或 Layer 被移除后保留。
 
+`ctx.identities(path, scope=None, *, local=False)` 按读取顺序遍历已声明叶子字段的 Identity，
+包括尚未赋值的项。默认使用 `ctx.scope`，也可传入其他 Scope，甚至是已没有活跃 Context 的 Scope。
+查询不会创建绑定或持有数据。共享字段始终只返回固定的 Identity。
+
 `ctx.bind(path, binding)` 只修改当前 Scope 中一个分层叶子字段的绑定。
-要配置 Compose 的贡献层，请直接调用 `compose.bind(ctx.scope, binding)`，这不会替换 Context 中的值。
+要配置 `ScopedCompose` 的贡献层，请直接调用 `compose.bind(ctx.scope, binding)`，这不会替换 Context 中的值。
 直接传 Identity 等价于 `ScopeBinding((identity,))`。
 构造 Context、调用 `fork()` 或 `derive()` 时可传入 `bindings={path: binding}`。
 键只能是路径字符串，不能是 Compose 对象。所有路径和绑定都通过检查后才会应用。
@@ -443,14 +447,31 @@ Scope viewer 和 binding identity 直接使用集合记录持有者。Context di
 
 ## Compose
 
-`Compose` 负责登记 token、精确撤销和 Scope 可见性。`Compose[L, R]` 分别描述应用定义的 Layer 和默认 query 的结果类型。构造函数接受 `factory` 和可选的 `query`；首次向某个 Identity 注册时，Compose 调用 `factory(init)` 创建 Layer，传入的 `ComposeLayerInit` 通过 `init.identity` 提供写入 Identity。
+`Compose[P, Q, R]` 是结构化协议，不是构造器。它只规定两个方法：
+`register(*args, **kwargs)` 的参数由 `P` 描述，返回撤销函数；
+`resolve(*args, **kwargs)` 的参数由 `Q` 描述，返回 `R`。
+根据贡献的可见范围选择具体实现：
 
-公开的 `ComposeLayer` 协议只要求一个同步方法：`register(registration, /, *args, **kwargs) -> Callable[[], None]`，返回的 disposer 精确移除本次登记的业务数据，不要求继承该协议。`compose.register(scope, /, *args, **kwargs)` 选择 Identity、注入唯一 token，并原样转发所有业务参数。registration 是只读的 `ComposeRegistration`，可以通过 `registration.scope` 和 `registration.binding` 读取登记来源。Layer 的 register 签名决定可接受的业务参数，包括 prepend/append、metadata 等关键字选项。固定依赖可以由 factory 闭包提供；跨层检查放在显式接收 Compose 和 Scope 的上层操作中。
+- `ScopedCompose` 为每个活跃 Identity 保存一层。`factory(init)` 接收
+  `ScopedLayerInit`，通过 `init.identity` 获取写入目标。调用
+  `tools.register(scope, "read")` 时，Layer 收到唯一的 `ScopedRegistration`，
+  其中保留注册时的 `scope` 和 `binding`。
+- `SharedCompose` 调用 `factory(init)` 为所有调用方创建同一层，
+  传入的 `ComposeLayerInit` 不包含 Identity。直接调用
+  `tools.register("read")`，Layer 收到的 `ComposeRegistration` 只标识本次登记，
+  不包含 Scope 或绑定。只读属性 `tools.layer` 在没有登记时为 `None`。
 
-查询接收与 `layers(scope)` 相同的实时 `ComposeView`，可重复迭代。直接迭代得到 Layer；`view.items()` 给出 Identity 和 Layer，`view.identities()` 还包括尚无登记的可见 Identity。省略 Scope 时只枚举有登记的 Identity。
+`ScopedLayerInit` 继承 `ComposeLayerInit`。接受基础类型的工厂可供两种实现复用；
+需要 `init.identity` 的工厂只适用于 `ScopedCompose`。
+
+Layer 只需实现同步的 `register(registration, /, *args, **kwargs)`，
+返回精确撤销本次贡献的同步函数，不必继承 `ComposeLayer` 协议。
+接受基础 token 的 Layer 可供两种实现复用；要求 `ScopedRegistration` 的 Layer
+只能用于 `ScopedCompose`。其余业务参数、索引和排序由 Layer 决定。
+固定依赖可由 factory 闭包提供，跨层检查放在外层操作中。
 
 ```python
-from slyme.context import Compose, Context, leaf
+from slyme.context import ComposeLayerInit, Context, ScopedCompose, SharedCompose, leaf
 
 
 class ValueLayer(dict):
@@ -463,41 +484,71 @@ class ValueLayer(dict):
         return dispose
 
 
+def make_layer(init: ComposeLayerInit) -> ValueLayer:
+    return ValueLayer()
+
+
+def collect(compose, scope, *, local=False):
+    layers = compose.layers(scope, local=local)
+    return tuple(value for layer in layers for value in layer.values())
+
+
 root = Context()
 root.declare({"tools": leaf(mode="register")})
-tools = Compose(
-    factory=lambda _: ValueLayer(),
-    query=lambda layers: tuple(value for layer in layers for value in layer.values()),
-)
+tools = ScopedCompose(factory=make_layer, query=collect)
 root.register("tools", tools)
 root.effect(lambda: tools.register(root.scope, "read"))
 
-agent = root.fork(scope=root.scope.fork(label="agent"))
+agent = root.derive()
 remove_agent = agent.effect(
     lambda: agent.get("tools").register(agent.scope, value="shell")
 )
 assert tools.resolve(agent.scope) == ("shell", "read")
 assert tools.resolve(agent.scope, local=True) == ("shell",)
-assert (
-    tools.resolve(agent.scope, lambda layers: sum(len(layer) for layer in layers)) == 2
-)
+assert len(tools) == 2
+assert tools.resolve(root.scope) == ("read",)
+
+
+def collect_shared(compose):
+    layer = compose.layer
+    return () if layer is None else tuple(layer.values())
+
+
+shared = SharedCompose(factory=make_layer, query=collect_shared)
+remove = shared.register("log")
+assert shared.resolve() == ("log",)
+remove()
+assert shared.resolve() == ()
 
 remove_agent()
 agent.dispose()
 root.dispose()
 ```
 
-`resolve(scope)` 使用构造时配置的 query；`resolve(scope, query)` 仅覆盖本次查询，可以返回不同类型。未配置默认 query 时必须显式提供，否则 resolve 抛出 ValueError。Query 组合可见的 Layer；每层自行管理存储、索引和本层顺序。
+两种构造器都要求传入 `factory` 和 `query`。
+`compose.resolve(*args, **kwargs)` 调用 `query(compose, *args, **kwargs)`，
+不保留任何关键字。示例中的 `collect` 接收 Scope 和 `local`，而
+`collect_shared` 不需要额外参数。临时使用其他查询时，直接调用
+`other_query(compose, ...)`。
 
-`layers(scope)` 惰性返回实际 Layer 对象，不复制贡献。按当前绑定的 Identity 列表再到父 Scope 展开，每个 Identity 只出现一次。`local=True` 只读取当前 Scope 的第一项 Identity。Identity 阻断在当前项之后生效，绑定阻断在整个列表之后生效，包括空层及重复 Identity。`layers()` 不传 Scope 时枚举全部活跃层；`local=True` 必须提供 Scope。读取不创建 Layer 或绑定。
+`ScopedCompose` 提供三种读取方式：
+
+- `identities(scope)` 按查找顺序返回 Identity，包括尚无登记的项。
+  先展开当前绑定，再查找父 Scope，按首次出现的顺序去重，遵循 Identity
+  和绑定的阻断规则。`local=True` 只选当前 Scope 的第一项。
+- `layer(identity)` 直接按 Identity 查找 Layer，不存在时返回 `None`。
+- `layers(scope)` 返回惰性、单次遍历的迭代器，按查找顺序跳过空层。
+  再次遍历时重新调用即可。不传 Scope 时，`identities()` 和 `layers()`
+  分别枚举所有活跃层的 Identity 和 Layer。`local=True` 需要提供 Scope。
+  这些读取都不会创建绑定或 Layer。
 
 不要在查询迭代期间修改 Compose 的结构。调用 handler 前先保存所选 handler 的快照。快照持有对象，但不会延长其外部资源的生命周期。通过 Layer 自己的接口检查业务数据；Compose 不会从仅保存聚合结果的 Layer 重建原始值。
 
-每次成功登记都保留唯一 token 和贡献来源 Scope，直到精确撤销。Compose 返回 `once()` 包装的 disposer，负责移除登记记录，在最终登记退出时移除层，调用 Layer disposer，最后释放 Scope。Layer disposer 不需要另行包装 `once()`。层的清理依据是登记存活状态，而不是层的大小、计算结果或真假值；`len(compose)` 返回活跃登记数量。拒绝登记时必须保持层数据不变。登记应通过 Compose，不要直接调用查询返回的 Layer 的 register。Layer 登记和撤销不得显式重入所属 Compose 的修改操作，框架不对任意层内修改提供事务回滚。清理失败会抛给调用方；重复调用 disposer 重现同一错误，但不重试清理。
+每次成功登记都保留唯一 token，`ScopedCompose` 还会保留来源 Scope，直到精确撤销。Compose 返回 `once()` 包装的 disposer，负责移除登记记录，在最终登记退出时移除层，再调用 Layer disposer。Layer disposer 不需要另行包装 `once()`。层的清理依据是登记存活状态，而不是层的大小、计算结果或真假值；`len(compose)` 返回活跃登记数量。拒绝登记时必须保持层数据不变。登记应通过 Compose，不要直接调用查询返回的 Layer 的 register。Layer 登记和撤销不得显式重入所属 Compose 的修改操作，框架不对任意层内修改提供事务回滚。清理失败会抛给调用方；重复调用 disposer 重现同一错误，但不重试清理。
 
-`compose.bind(scope, binding)` 直接替换指定 Scope 的绑定，传入 `None` 移除绑定。已有注册仍归原 Identity；撤销只清理原注册。
+在 `ScopedCompose` 上，`compose.bind(scope, binding)` 直接替换指定 Scope 的绑定，传入 `None` 移除绑定。已有注册仍归原 Identity；撤销只清理原注册。
 
-`ctx.effect(lambda: ctx.get(path).register(target_scope, value))` 通过 ctx.scope 获取 Compose，显式选择登记层，并负责撤销，即使 target_scope 与它无关。Context 叶子被替换后，disposer 仍指向原 Compose。直接调用 compose.register 时由调用方负责所有权。子 Context 可以在相同路径登记另一个 Compose，获得独立集合。
+`ctx.effect(lambda: ctx.get(path).register(target_scope, value))` 通过 `ctx.scope` 获取 `ScopedCompose`，显式选择登记层，并负责撤销，即使 target_scope 与它无关。Context 叶子被替换后，disposer 仍指向原 Compose。直接调用 compose.register 时由调用方负责所有权。子 Context 可以在相同路径登记另一个 Compose，获得独立集合。
 
 ## 结构化操作与投影
 
@@ -564,6 +615,8 @@ assert nested_path.get("settings").flatten() == {"settings.theme": "dark"}
 两者默认解析绑定 Scope 的 Identity 列表与父链上的有效视图，也都接受 `local=True`。`ContextView` 只接受相对字符串路径；空字符串表示 View 自身，也是 `keys()` 和 `to_dict()` 的默认路径。绝对路径直接交给 Context 查询。View 的 `flatten()` 仍返回以存储区绝对路径为键的字典。两种方法都不会复制 leaf value。
 创建新根并声明所有被复制的路径后，遍历 `ctx.flatten("app").items()`，逐项调用 `snapshot.set(path, value)` 物化值；这里选择 `app` 等业务子树，复制的字段必须全部采用 `assign` 模式；整根 flatten 还包含 register 模式的框架配置。
 `register` 字段需要在新 owner 上显式调用 `register()`，快照不会转移所有权。
-新应用根默认获得新的 Scope，因此看不到目标为源 Scope 的
-contribution；显式复用该 Scope 会共享 Compose 可见性，但不同 Context 根仍不会共享
-Context 数据。
+
+复制 Compose 值会共享同一实例，但不会转移登记的所有权。
+对于 `ScopedCompose`，新根默认使用新的 Scope，看不到在原 Scope 上的登记。
+显式复用原 Scope 可以恢复可见性，但两个根的 Context 存储区仍然独立。
+对于 `SharedCompose`，无论使用哪个 Scope，看到的都是同一层。

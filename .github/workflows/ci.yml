@@ -103,7 +103,14 @@ jobs:
           .venv-smoke/bin/python - <<'PY'
           import asyncio
           import slyme
-          from slyme.context import Compose, Context, leaf
+          from slyme.context import (
+              ComposeLayerInit,
+              Context,
+              ScopedCompose,
+              ScopedLayerInit,
+              SharedCompose,
+              leaf,
+          )
           from slyme.node import node
           from slyme.execution import await_result, run
           from slyme.utils.exception import ExceptionGroup, exception_group
@@ -115,21 +122,36 @@ jobs:
           assert ctx.entry_def("value") is ctx.entry_defs["value"]
 
           class ValueLayer(dict):
+              def __init__(self, init: ComposeLayerInit):
+                  super().__init__()
+                  self.init = init
+
               def register(self, registration, /, value):
                   self[registration] = value
                   return lambda: self.pop(registration)
 
-          values = Compose(
-              factory=lambda _: ValueLayer(),
-              query=lambda layers: tuple(
-                  value for layer in layers for value in layer.values()
+          values = ScopedCompose(
+              factory=ValueLayer,
+              query=lambda compose, scope: tuple(
+                  value for layer in compose.layers(scope) for value in layer.values()
               ),
           )
           assert values.resolve(ctx.scope) == ()
           remove = ctx.effect(lambda: values.register(ctx.scope, "value"))
           assert values.resolve(ctx.scope) == ("value",)
+          assert len(values) == 1
+          assert isinstance(next(values.layers(ctx.scope)).init, ScopedLayerInit)
+          assert tuple(ctx.identities("value")) == (ctx.binding("value").identity,)
           remove()
           assert values.resolve(ctx.scope) == ()
+
+          shared = SharedCompose(factory=ValueLayer, query=len)
+          remove = shared.register("tool")
+          assert shared.resolve() == 1
+          assert isinstance(shared.layer.init, ComposeLayerInit)
+          remove()
+          assert shared.resolve() == 0
+          assert shared.layer is None
 
           @node(inject_ctx=True)
           async def value(ctx):

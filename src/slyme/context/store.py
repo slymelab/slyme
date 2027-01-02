@@ -316,6 +316,11 @@ class _LeafEntry(ABC):
     def binding(self, scope: Scope) -> ScopeBinding | None: ...
 
     @abstractmethod
+    def identities(
+        self, scope: Scope, *, local: bool = False
+    ) -> Iterator[Identity]: ...
+
+    @abstractmethod
     def check_binding(
         self, scope: Scope, path: str, binding: ScopeBinding | None
     ) -> tuple[_ScopedEntry, ScopeBinding | None]:
@@ -395,6 +400,9 @@ class _SharedEntry(_LeafEntry):
     def binding(self, scope: Scope) -> ScopeBinding:
         return self._binding
 
+    def identities(self, scope: Scope, *, local: bool = False) -> Iterator[Identity]:
+        return iter(self._binding.identities)
+
     def check_binding(
         self, scope: Scope, path: str, binding: ScopeBinding | None
     ) -> NoReturn:
@@ -450,6 +458,9 @@ class _ScopedEntry(_LeafEntry):
     def binding(self, scope: Scope) -> ScopeBinding | None:
         return self._scope_bindings.get(scope)
 
+    def identities(self, scope: Scope, *, local: bool = False) -> Iterator[Identity]:
+        return identities(scope, self._scope_bindings, local=local)
+
     def check_binding(
         self, scope: Scope, path: str, binding: ScopeBinding | None
     ) -> tuple[_ScopedEntry, ScopeBinding | None]:
@@ -483,7 +494,7 @@ class _ScopedEntry(_LeafEntry):
 
     def get(self, scope: Scope, *, local: bool = False) -> Any:
         """Return the first visible value, or _MISSING without acquiring ownership."""
-        for identity in identities(scope, self._scope_bindings, local=local):
+        for identity in self.identities(scope, local=local):
             data = self._data.get(identity)
             if data is not None and data.value is not _MISSING:
                 return data.value
@@ -660,6 +671,11 @@ class _Store:
 
     def binding(self, scope: Scope, path: str) -> ScopeBinding | None:
         return self._leaf(path).binding(scope)
+
+    def identities(
+        self, scope: Scope, path: str, *, local: bool = False
+    ) -> Iterator[Identity]:
+        return self._leaf(path).identities(scope, local=local)
 
     def bind(self, scope: Scope, path: str, binding: Binding) -> None:
         """Replace or remove a scoped binding after validating its write Identity."""

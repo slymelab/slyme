@@ -36,7 +36,7 @@ Tree 的内置数据类使用 slots，不提供实例字典或弱引用支持。
 
 ## Context 持有的默认配置
 
-根 `Context()` 从 `slyme.context.default` 安装两个用于数据和求值的 register 模式字段，每个字段持有独立的 Compose：
+根 `Context()` 从 `slyme.context.default` 安装两个用于数据和求值的 register 模式字段，每个字段持有独立的 `ScopedCompose`：
 
 | 路径 | contribution |
 | --- | --- |
@@ -89,7 +89,7 @@ ctx.dispose()
 
 ## Scope 隔离
 
-根 Context 为每个内置字段安装一个共享 Compose。要隔离子级贡献，请阻断 Compose 对象本身的继承，不要绑定路径或替换实例。独立的根拥有自己的默认配置。
+每个内置字段都在整棵 Context 树中共享一个 `ScopedCompose` 实例。要隔离子级贡献，请阻断 `ScopedCompose` 对象本身的继承，不要绑定路径或替换实例。独立的根拥有自己的默认配置。
 
 ```python
 from slyme.context import Context, ScopeBinding

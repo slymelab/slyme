@@ -24,10 +24,10 @@ assert any(obj.get("value") == "input.message" for obj in objects)
 
 ## Selecting rules
 
-Only the caller selects rules. `$.inspection.tree_rules` holds a root-owned Compose of scoped `TreeRules` contributions. Resolve it once before inspection. Inspection itself takes no Context and has no implicit defaults.
+Only the caller selects rules. `$.inspection.tree_rules` holds a root-owned `ScopedCompose` of `TreeRules` contributions. Resolve it once before inspection. Inspection itself takes no Context and has no implicit defaults.
 
 - The framework rules expand Node fields (`func`, `params`, `metadata`, `inject_ctx`, `result_to`), Auto's `value`, standard containers and Tree keys.
-- Context exposes its disposal mode, children, Scope and entry definitions (`slyme.entry_def`), not stored values. A ContextView exposes its path. A Compose has type `slyme.compose` and no children.
+- Context exposes its disposal mode, children, Scope and entry definitions (`slyme.entry_def`), not stored values. A ContextView exposes its path. The two Compose implementations expose only `slyme.scoped_compose` or `slyme.shared_compose`, with no children.
 - For scalars, containers and Tree keys without a Context use `COMMON_INSPECTION_TREE_RULES` from `slyme.inspection.common`. To extend a snapshot, use `TreeRules.merge((custom, rules))`. The first handler for an exact type wins. Unregistered objects are leaves.
 
 Each object goes through `flatten_one` once. A `TreeResolver` may override dispatch but cannot require a path (`takes_aux=True`): a shared object can have multiple parents. Handlers and resolvers are ordinary synchronous Python code; keep them side-effect-free.

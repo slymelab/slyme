@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 from typing_extensions import assert_type
 
-from slyme.context import Context, EntryDef, Lifecycle, Scope, ScopeBinding
+from slyme.context import Context, EntryDef, Identity, Lifecycle, Scope, ScopeBinding
 from slyme.context.core import ContextView
 from slyme.context.store import _Store
 
@@ -15,6 +15,9 @@ from slyme.context.store import _Store
 def check_binding_types(ctx: Context, field: str, scope: Scope) -> None:
     assert_type(ctx.binding(field), ScopeBinding | None)
     assert_type(ctx.binding("value", scope), ScopeBinding | None)
+    assert_type(ctx.identities(field), Iterator[Identity])
+    assert_type(ctx.identities(field, scope, local=True), Iterator[Identity])
+    ctx.identities(field, "wrong")  # type: ignore[arg-type]
 
 
 def check_path_types(ctx: Context, store: _Store, field: str) -> None:

@@ -6,7 +6,7 @@ import weakref
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, ScopeBinding, leaf
+from slyme.context import Context, Identity, ScopeBinding, ScopedCompose, leaf
 from slyme.context.core import ContextPathError
 from slyme.execution import await_result
 from slyme.utils.exception import BaseExceptionGroup
@@ -272,7 +272,7 @@ def test_context_owns_bindings_declarations_and_compose_effects() -> None:
     }
     ctx = Context()
     ctx.declare(declaration)
-    hooks = Compose(factory=ValueLayer, query=collect_values)
+    hooks = ScopedCompose(factory=ValueLayer, query=collect_values)
     ctx.register("hooks", hooks)
     remove_plugin = ctx.declare({"plugin": {"value": leaf()}})
     ctx.set("plugin.value", 1)
@@ -283,7 +283,7 @@ def test_context_owns_bindings_declarations_and_compose_effects() -> None:
     assert hooks.resolve(ctx.scope) == (first, "second")
     assert hooks.resolve(ctx.scope)[0]["metadata"] == {"owner": "test"}
     with pytest.raises(ContextPathError, match="register"):
-        ctx.set("hooks", Compose(factory=ValueLayer, query=collect_values))
+        ctx.set("hooks", ScopedCompose(factory=ValueLayer, query=collect_values))
 
     remove_plugin()
     remove_plugin()
@@ -297,14 +297,14 @@ def test_compose_effect_keeps_its_target_when_the_context_leaf_is_replaced() -> 
     declaration = {"hooks": leaf()}
     ctx = Context()
     ctx.declare(declaration)
-    hooks = Compose(factory=ValueLayer, query=collect_values)
+    hooks = ScopedCompose(factory=ValueLayer, query=collect_values)
     ctx.set("hooks", hooks)
     other = ctx.scope.fork()
 
     dispose = ctx.effect(lambda: ctx.get("hooks").register(other, "other"))
     assert hooks.resolve(ctx.scope) == ()
     assert hooks.resolve(other) == ("other",)
-    replacement = Compose(factory=ValueLayer, query=collect_values)
+    replacement = ScopedCompose(factory=ValueLayer, query=collect_values)
     ctx.set("hooks", replacement)
     ctx.effect(lambda: ctx.get("hooks").register(other, "replacement"))
     dispose()

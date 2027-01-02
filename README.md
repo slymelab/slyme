@@ -102,7 +102,11 @@ helper or create a second orchestration API inside a service class.
 Assemble with ordinary functions, Node sequences and normal loops/branches.
 Accept named child Nodes when callers need to replace a role, and sequences for
 ordered extensible regions. Reuse the default assembly when changing one role.
-Use Compose when independent owners must add/remove contributions at runtime.
+Use `ScopedCompose` when independent owners contribute by Scope, or
+`SharedCompose` for a single layer shared by all callers. Both implement the
+`Compose` protocol. Supply `factory` and `query` at construction. Both call
+`factory(init)` with a `ComposeLayerInit`; `ScopedLayerInit` adds `identity`.
+`compose.resolve(*args, **kwargs)` calls `query(compose, *args, **kwargs)`.
 
 ## Test the public behavior
 
@@ -142,10 +146,12 @@ release held work even if an assertion fails.
   in `finally`. Declared fields inherit values unless a visibility barrier stops them.
 - Construction, `fork()` and `derive()` accept a path-only `bindings` mapping
   before facet setup. Use `ctx.bind(path, binding)` for one scoped leaf and
-  `compose.bind(ctx.scope, binding)` for a Compose. Pass `None` to unbind.
+  `compose.bind(ctx.scope, binding)` for a `ScopedCompose`. Pass `None` to unbind.
   The change is visible immediately on the shared Scope and does not move
   values or registrations. While a scoped registration is active, its writing
   Scope must keep the same first Identity but may change fallback Identities and `blocked`.
+- Use `ctx.binding(path)` to inspect a leaf's local binding and
+  `ctx.identities(path)` to iterate its lookup route, including empty slots.
 - Stop and join application tasks **before** disposing resources they use.
   Context owns effects and child Contexts, not arbitrary running tasks.
 - `auto(child_node)` uses a temporary derived Context and disposes it before

@@ -36,7 +36,7 @@ For traversal without a Context, explicitly import `DATA_RULES` from `slyme.tree
 
 ## Context-owned defaults
 
-Root `Context()` installs two data and evaluation fields in register mode from `slyme.context.default`. Each contains its own Compose:
+Root `Context()` installs two data and evaluation fields in register mode from `slyme.context.default`. Each contains its own `ScopedCompose`:
 
 | Path | Contributions |
 | --- | --- |
@@ -89,8 +89,8 @@ ctx.dispose()
 
 ## Scope isolation
 
-The root installs one shared Compose per built-in field. Block inheritance on the
-Compose object, not its path, to isolate a child's contributions without replacing
+The root shares one `ScopedCompose` instance per built-in field. Block inheritance on the
+provider, not its path, to isolate a child's contributions without replacing
 the provider. A separate root installs its own defaults.
 
 ```python

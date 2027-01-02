@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Generic, Literal, overload
@@ -14,7 +14,7 @@ from slyme.execution import continuation, once
 
 from .default import _declare_defaults, _install_defaults
 from .lifecycle import Lifecycle, _Cleanup, _Disposer, _Effect
-from .scope import Binding, Scope, ScopeBinding
+from .scope import Binding, Identity, Scope, ScopeBinding
 from .store import _CONTAINER, ContextPathError, DeclarationTree, EntryDef, _Store
 from .store import _MISSING as _STORE_MISSING
 
@@ -35,7 +35,7 @@ class Context(Generic[_F]):
     modify the same store during a mutation, even through another Context.
     Context owns the parent/child tree; Lifecycle owns effects, disposal mode,
     and disposal state.
-    Roots install independent framework Composes under `$`. Their instances
+    Roots install independent ScopedCompose providers under `$`. Their instances
     are shared in the store; their contributions still follow the bound Scope.
     The optional facet is a per-Context business object, created synchronously
     and retained after disposal. It is not inherited or automatically disposed.
@@ -305,6 +305,19 @@ class Context(Generic[_F]):
         """
         self._lifecycle.assert_readable()
         return self._store.binding(self.scope if scope is None else scope, path)
+
+    def identities(
+        self, path: str, scope: Scope | None = None, *, local: bool = False
+    ) -> Iterator[Identity]:
+        """Iterate a leaf's lookup route, including Identities without values.
+
+        Use this Context's store and default to its Scope. Local lookup selects
+        only the writable Identity. A shared leaf always has one fixed Identity.
+        """
+        self._lifecycle.assert_readable()
+        return self._store.identities(
+            self.scope if scope is None else scope, path, local=local
+        )
 
     def exists(self, path: str, *, local: bool = False) -> bool:
         """Declared containers always exist; leaves require a visible value."""

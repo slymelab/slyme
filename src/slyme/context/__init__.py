@@ -8,7 +8,10 @@ from .compose import (
     ComposeLayer,
     ComposeLayerInit,
     ComposeRegistration,
-    ComposeView,
+    ScopedCompose,
+    ScopedLayerInit,
+    ScopedRegistration,
+    SharedCompose,
 )
 from .core import Context, ContextView
 from .lifecycle import Lifecycle
@@ -31,7 +34,6 @@ __all__ = [
     "ComposeLayer",
     "ComposeLayerInit",
     "ComposeRegistration",
-    "ComposeView",
     "Context",
     "ContextView",
     "ContextPathError",
@@ -46,6 +48,10 @@ __all__ = [
     "LeafConfig",
     "Scope",
     "ScopeBinding",
+    "ScopedCompose",
+    "ScopedLayerInit",
+    "ScopedRegistration",
+    "SharedCompose",
     "container",
     "leaf",
 ]

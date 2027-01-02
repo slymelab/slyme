@@ -1,14 +1,14 @@
 # Copyright 2026 The SlymeLab Team
 # SPDX-License-Identifier: MIT
 
-"""Scope-aware reversible registration in application-defined layers."""
+"""Reversible contributions to scoped or shared application-defined layers."""
 
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Generic, ParamSpec, Protocol, TypeVar, overload
+from typing import Any, Concatenate, Generic, ParamSpec, Protocol, TypeAlias, TypeVar
 
 from slyme.execution import once
 
@@ -19,210 +19,270 @@ __all__ = [
     "ComposeLayer",
     "ComposeLayerInit",
     "ComposeRegistration",
-    "ComposeView",
+    "ScopedCompose",
+    "ScopedLayerInit",
+    "ScopedRegistration",
+    "SharedCompose",
 ]
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-_S = TypeVar("_S")
+_RegisterP = ParamSpec("_RegisterP")
+_ResolveP = ParamSpec("_ResolveP")
+_ResultT = TypeVar("_ResultT", covariant=True)
+
+
+class Compose(Protocol[_RegisterP, _ResolveP, _ResultT]):
+    """Contribute and resolve with independent business signatures."""
+
+    def register(
+        self, /, *args: _RegisterP.args, **kwargs: _RegisterP.kwargs
+    ) -> Callable[[], None]: ...
+
+    def resolve(
+        self, /, *args: _ResolveP.args, **kwargs: _ResolveP.kwargs
+    ) -> _ResultT: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ComposeLayerInit:
-    """Inputs supplied to the factory when creating a layer."""
+    """Common input to a layer factory, independent of Scope."""
+
+
+class ComposeRegistration:
+    """Unique token for one registration."""
+
+    __slots__ = ()
+
+
+_RegistrationT = TypeVar(
+    "_RegistrationT", bound=ComposeRegistration, contravariant=True
+)
+
+
+class ComposeLayer(Protocol[_RegistrationT, _RegisterP]):
+    """Store a contribution and return its synchronous, exact cleanup.
+
+    Leave the layer unchanged on failure. Register only through the owning
+    Compose. Neither registration nor cleanup may mutate it recursively.
+    The Compose invokes each cleanup at most once.
+    """
+
+    def register(
+        self,
+        registration: _RegistrationT,
+        /,
+        *args: _RegisterP.args,
+        **kwargs: _RegisterP.kwargs,
+    ) -> Callable[[], None]: ...
+
+
+_ComposeT = TypeVar("_ComposeT")
+_Query: TypeAlias = Callable[Concatenate[_ComposeT, _ResolveP], _ResultT]
+
+# Capture the query separately so a lambda does not erase the inferred layer type.
+_QueryT = TypeVar("_QueryT", bound=Callable[..., Any], covariant=True)
+_SharedLayerT = TypeVar(
+    "_SharedLayerT", bound=ComposeLayer[ComposeRegistration, ...], covariant=True
+)
+
+
+class SharedCompose(Generic[_SharedLayerT, _QueryT]):
+    """Share one layer without Scopes or bindings.
+
+    The factory receives a ComposeLayerInit on the first registration.
+    The final withdrawal releases the layer.
+    """
+
+    __slots__ = ("_factory", "_query", "_layer", "_registrations", "__weakref__")
+
+    def __init__(
+        self,
+        *,
+        factory: Callable[[ComposeLayerInit], _SharedLayerT],
+        query: _QueryT,
+    ) -> None:
+        self._factory = factory
+        self._query = query
+        self._layer: _SharedLayerT | None = None
+        self._registrations: set[ComposeRegistration] = set()
+
+    def register(
+        self: SharedCompose[ComposeLayer[ComposeRegistration, _RegisterP], _QueryT],
+        /,
+        *args: _RegisterP.args,
+        **kwargs: _RegisterP.kwargs,
+    ) -> Callable[[], None]:
+        """Register in the shared layer and return a once-only disposer."""
+        layer = self._layer
+        if layer is None:
+            layer = self._factory(ComposeLayerInit())
+
+        token = ComposeRegistration()
+        cleanup = layer.register(token, *args, **kwargs)
+        self._layer = layer
+        self._registrations.add(token)
+
+        @once
+        def dispose() -> None:
+            self._registrations.remove(token)
+            if not self._registrations:
+                self._layer = None
+            cleanup()
+
+        return dispose
+
+    def resolve(
+        self: SharedCompose[
+            _SharedLayerT,
+            _Query[SharedCompose[_SharedLayerT, Any], _ResolveP, _ResultT],
+        ],
+        /,
+        *args: _ResolveP.args,
+        **kwargs: _ResolveP.kwargs,
+    ) -> _ResultT:
+        """Forward business arguments to the configured query."""
+        return self._query(self, *args, **kwargs)
+
+    @property
+    def layer(self) -> _SharedLayerT | None:
+        """The live layer, or None when there are no registrations."""
+        return self._layer
+
+    def __len__(self) -> int:
+        return len(self._registrations)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ScopedLayerInit(ComposeLayerInit):
+    """The writable Identity of a new scoped layer."""
 
     identity: Identity
 
 
 @dataclass(frozen=True, eq=False, slots=True)
-class ComposeRegistration:
-    """The unique token and write origin of one registration."""
+class ScopedRegistration(ComposeRegistration):
+    """A registration tied to its original Scope and binding, even after rebinding."""
 
     scope: Scope
     binding: ScopeBinding
 
 
-class ComposeLayer(Protocol[_P]):
-    """Synchronous, token-addressed storage for one Identity.
+_ScopedLayerT = TypeVar(
+    "_ScopedLayerT", bound=ComposeLayer[ScopedRegistration, ...], covariant=True
+)
 
-    register returns a synchronous disposer for exactly that registration and
-    must leave data unchanged on failure. Neither registration nor disposal
-    explicitly reenters its owning Compose. Compose alone registers on its layers
-    and invokes each returned disposer at most once.
-    The remaining arguments belong to the application.
+
+@dataclass(slots=True)
+class _Bucket(Generic[_ScopedLayerT]):
+    layer: _ScopedLayerT
+    registrations: set[ScopedRegistration] = field(default_factory=set)
+
+
+class ScopedCompose(Generic[_ScopedLayerT, _QueryT]):
+    """One layer per writable Identity. Queries choose which layers to read.
+
+    The factory receives a ScopedLayerInit with the writable Identity.
+    Rebinding affects future lookups and writes, not existing registrations.
+    Each contribution retains its originating Scope until withdrawn. Snapshot
+    selected values before calling code that may mutate the Compose.
     """
 
-    def register(
-        self, registration: ComposeRegistration, /, *args: _P.args, **kwargs: _P.kwargs
-    ) -> Callable[[], None]: ...
-
-
-_L = TypeVar("_L", bound=ComposeLayer[...], covariant=True)
-
-
-@dataclass
-class _Bucket(Generic[_L]):
-    data: _L
-    registrations: set[ComposeRegistration] = field(default_factory=set)
-
-
-@dataclass(frozen=True, eq=False, slots=True)
-class ComposeView(Iterable[_L]):
-    """A live, reiterable selection of layers in lookup order."""
-
-    _compose: Compose[_L, Any] = field(repr=False)
-    scope: Scope | None
-    local: bool
-
-    def identities(self) -> Iterator[Identity]:
-        """Include visible empty bindings; an unscoped view enumerates live buckets."""
-        if self.scope is None:
-            return iter(self._compose._buckets)
-        return identities(self.scope, self._compose._scope_bindings, local=self.local)
-
-    def items(self) -> Iterator[tuple[Identity, _L]]:
-        """Yield the identity and data of each visible live layer."""
-        buckets = self._compose._buckets
-        for identity in self.identities():
-            bucket = buckets.get(identity)
-            if bucket is not None:
-                yield identity, bucket.data
-
-    def __iter__(self) -> Iterator[_L]:
-        return (layer for _, layer in self.items())
-
-
-class Compose(Generic[_L, _R]):
-    """Own registration tokens and expose visible layers in explicit lookup order.
-
-    The factory receives ComposeLayerInit with the writable Identity.
-    A layer receives a unique ComposeRegistration and the business arguments.
-
-    Queries receive live layers, not copies. Do not mutate the Compose
-    while iterating them; snapshot selected values before invoking user code.
-    Contributions retain their Scopes until their exact disposers run.
-    """
-
-    __slots__ = (
-        "_factory",
-        "_query",
-        "_buckets",
-        "_scope_bindings",
-        "__weakref__",
-    )
+    __slots__ = ("_factory", "_query", "_scope_bindings", "_buckets", "__weakref__")
 
     def __init__(
         self,
         *,
-        factory: Callable[[ComposeLayerInit], _L],
-        query: Callable[[ComposeView[_L]], _R] | None = None,
+        factory: Callable[[ScopedLayerInit], _ScopedLayerT],
+        query: _QueryT,
     ) -> None:
         self._factory = factory
         self._query = query
         self._scope_bindings: weakref.WeakKeyDictionary[Scope, ScopeBinding] = (
             weakref.WeakKeyDictionary()
         )
-        self._buckets: dict[Identity, _Bucket[_L]] = {}
-
-    def binding(self, scope: Scope) -> ScopeBinding | None:
-        """Return this Scope's own binding without inheriting or creating one."""
-        return self._scope_bindings.get(scope)
-
-    def bind(self, scope: Scope, binding: Binding) -> None:
-        """Replace a Scope's binding, or remove it with None. Registrations stay put."""
-        selected = normalize_binding(binding)
-        if selected is None:
-            self._scope_bindings.pop(scope, None)
-        else:
-            self._scope_bindings[scope] = selected
+        self._buckets: dict[Identity, _Bucket[_ScopedLayerT]] = {}
 
     def register(
-        self: Compose[ComposeLayer[_P], _R],
+        self: ScopedCompose[ComposeLayer[ScopedRegistration, _RegisterP], _QueryT],
         scope: Scope,
         /,
-        *args: _P.args,
-        **kwargs: _P.kwargs,
+        *args: _RegisterP.args,
+        **kwargs: _RegisterP.kwargs,
     ) -> Callable[[], None]:
-        """Register the business arguments and return their exact disposer.
-
-        Disposers retain this Compose until called and replay a cleanup failure
-        without retrying. Removing the last registration drops its layer;
-        Scope bindings are independent of layer contents.
-        """
+        """Register in the first Identity and return a once-only disposer."""
         binding = self._scope_bindings.get(scope)
         if binding is None:
             binding = self._scope_bindings[scope] = ScopeBinding()
         identity = binding.identity
         bucket = self._buckets.get(identity)
         if bucket is None:
-            bucket = _Bucket(self._factory(ComposeLayerInit(identity=identity)))
+            bucket = _Bucket(self._factory(ScopedLayerInit(identity=identity)))
+
+        token = ScopedRegistration(scope, binding)
+        cleanup = bucket.layer.register(token, *args, **kwargs)
+        if not bucket.registrations:
             self._buckets[identity] = bucket
-        registration = ComposeRegistration(scope, binding)
-        try:
-            cleanup = bucket.data.register(registration, *args, **kwargs)
-        except BaseException:
-            if not bucket.registrations:
-                del self._buckets[identity]
-            raise
-        bucket.registrations.add(registration)
+        bucket.registrations.add(token)
 
         @once
         def dispose() -> None:
-            self._remove(registration, cleanup)
+            bucket.registrations.remove(token)
+            if not bucket.registrations:
+                del self._buckets[identity]
+            cleanup()
 
         return dispose
 
-    def _remove(
-        self, registration: ComposeRegistration, cleanup: Callable[[], None]
-    ) -> None:
-        identity = registration.binding.identity
-        bucket = self._buckets[identity]
-        bucket.registrations.remove(registration)
-        if not bucket.registrations:
-            del self._buckets[identity]
-        cleanup()
+    def resolve(
+        self: ScopedCompose[
+            _ScopedLayerT,
+            _Query[ScopedCompose[_ScopedLayerT, Any], _ResolveP, _ResultT],
+        ],
+        /,
+        *args: _ResolveP.args,
+        **kwargs: _ResolveP.kwargs,
+    ) -> _ResultT:
+        """Forward business arguments to the configured query."""
+        return self._query(self, *args, **kwargs)
+
+    def bind(self, scope: Scope, binding: Binding) -> None:
+        """Replace a Scope's binding, or remove it with None."""
+        selected = normalize_binding(binding)
+        if selected is None:
+            self._scope_bindings.pop(scope, None)
+        else:
+            self._scope_bindings[scope] = selected
+
+    def binding(self, scope: Scope) -> ScopeBinding | None:
+        """Return this Scope's own binding without inheriting or creating one."""
+        return self._scope_bindings.get(scope)
+
+    def identities(
+        self, scope: Scope | None = None, *, local: bool = False
+    ) -> Iterator[Identity]:
+        """Yield the lookup route including empty slots, or all live layer keys."""
+        if scope is None:
+            if local:
+                raise ValueError("local=True requires a Scope.")
+            return iter(self._buckets)
+        return identities(scope, self._scope_bindings, local=local)
+
+    def layer(self, identity: Identity) -> _ScopedLayerT | None:
+        """Look up one layer directly, without visibility filtering or creation."""
+        bucket = self._buckets.get(identity)
+        return None if bucket is None else bucket.layer
 
     def layers(
-        self,
-        scope: Scope | None = None,
-        *,
-        local: bool = False,
-    ) -> ComposeView[_L]:
-        """Select layers lazily; local reads use only the Scope's writable Identity."""
-        if scope is None and local:
-            raise ValueError("local=True requires a Scope.")
-        return ComposeView(self, scope, local)
-
-    @overload
-    def resolve(
-        self,
-        scope: Scope,
-        query: None = None,
-        *,
-        local: bool = False,
-    ) -> _R: ...
-    @overload
-    def resolve(
-        self,
-        scope: Scope,
-        query: Callable[[ComposeView[_L]], _S],
-        *,
-        local: bool = False,
-    ) -> _S: ...
-    def resolve(
-        self,
-        scope: Scope,
-        query: Callable[[ComposeView[_L]], _S] | None = None,
-        *,
-        local: bool = False,
-    ) -> _R | _S:
-        """Apply the supplied query or the constructor's default to visible data."""
-        if query is None:
-            if self._query is None:
-                raise ValueError("Compose.resolve() requires a query.")
-            return self._query(self.layers(scope, local=local))
-        return query(self.layers(scope, local=local))
+        self, scope: Scope | None = None, *, local: bool = False
+    ) -> Iterator[_ScopedLayerT]:
+        """Iterate existing layers in lookup order, or all layers without a Scope."""
+        for identity in self.identities(scope, local=local):
+            layer = self.layer(identity)
+            if layer is not None:
+                yield layer
 
     def __len__(self) -> int:
-        """Return the number of live registrations, independent of layer contents."""
+        """Count registrations independently of layer contents."""
         return sum(len(bucket.registrations) for bucket in self._buckets.values())
+
+    def __bool__(self) -> bool:
+        return bool(self._buckets)

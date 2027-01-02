@@ -12,11 +12,14 @@ from slyme.context import (
     ComposeLayer,
     ComposeLayerInit,
     ComposeRegistration,
-    ComposeView,
     Context,
     Identity,
     Scope,
     ScopeBinding,
+    ScopedCompose,
+    ScopedLayerInit,
+    ScopedRegistration,
+    SharedCompose,
     leaf,
 )
 from tests.compose_helpers import ValueLayer, collect_values, first_value, merge_values
@@ -27,6 +30,8 @@ R = {"hooks": leaf(), "tools": leaf()}
 def test_composition_exports_its_layer_protocol() -> None:
     assert context_module.Compose is Compose
     assert context_module.ComposeLayer is ComposeLayer
+    assert context_module.ScopedCompose is ScopedCompose
+    assert context_module.SharedCompose is SharedCompose
     assert not hasattr(context_module, "Value")
 
 
@@ -40,7 +45,7 @@ def test_registration_origin_and_factory_closure_across_shared_writers() -> None
             self.owner = owner
             self.identity = identity
 
-        def register(self, registration: ComposeRegistration, /, name: str):
+        def register(self, registration: ScopedRegistration, /, name: str):
             assert self.identity is registration.binding.identity
             if name != "search":
                 raise ValueError(f"{registration.scope.label} cannot register {name}")
@@ -51,12 +56,12 @@ def test_registration_origin_and_factory_closure_across_shared_writers() -> None
 
             return remove
 
-    def factory(init: ComposeLayerInit):
+    def factory(init: ScopedLayerInit):
         layer = NamedLayer(tools, init.identity)
         created.append(layer)
         return layer
 
-    tools = Compose(factory=factory)
+    tools = ScopedCompose(factory=factory, query=len)
     left = Scope(label="left")
     tools.bind(left, shared)
     right = Scope(label="right")
@@ -67,6 +72,7 @@ def test_registration_origin_and_factory_closure_across_shared_writers() -> None
     (layer,) = created
     assert layer.owner is tools
     a, b, c = layer
+    assert isinstance(a, ScopedRegistration)
     assert a != b and a.scope is b.scope is left
     assert a.binding is b.binding
     assert c.scope is right and c.binding != a.binding
@@ -82,43 +88,50 @@ def test_registration_origin_and_factory_closure_across_shared_writers() -> None
     assert len(created) == 2 and created[-1].identity is shared
 
 
-def test_query_view_is_lazy_live_and_keeps_empty_identities_in_order() -> None:
-    tools = Compose(factory=ValueLayer, query=lambda view: view)
+def test_layer_lookup_and_routes_distinguish_empty_and_hidden_identities() -> None:
+    tools = ScopedCompose(factory=ValueLayer, query=collect_values)
     shared, empty = Identity(), Identity(blocked=True)
     hidden = Scope()
     remove_hidden = tools.register(hidden, "hidden")
+    hidden_id = tools.binding(hidden).identity
     source = Scope()
     tools.bind(source, shared)
     scope = hidden.fork()
     tools.bind(scope, (shared, empty))
     binding = tools.binding(scope)
-    assert binding is not None and binding.identities == (shared, empty)
-    view = tools.resolve(scope)
-    assert isinstance(view, ComposeView)
-    assert view.scope is scope and not view.local
-    assert tuple(view.identities()) == (shared, empty)
-    assert tuple(view.items()) == tuple(view) == ()
+    assert tuple(tools.identities(scope)) == (shared, empty)
+    assert tuple(tools.identities(scope, local=True)) == (shared,)
+    assert tools.layer(shared) is tools.layer(empty) is None
+    assert not tuple(tools.layers(scope))
+    assert tuple(tools.identities()) == (hidden_id,)
+    with pytest.raises(ValueError, match="requires a Scope"):
+        tools.identities(local=True)
+
     remove = tools.register(source, "visible")
-    (layer,) = view
-    assert tuple(view.items()) == ((shared, layer),)
-    local = tools.resolve(scope, lambda view: view, local=True)
-    assert local.local and tuple(local.identities()) == (shared,)
-    all_layers = tools.layers()
-    assert all_layers.scope is None
-    assert list(all_layers.identities()) == [key for key, _ in all_layers.items()]
-    assert empty not in all_layers.identities()
+    layers = tools.layers(scope)
+    layer = next(layers)
+    assert layer is tools.layer(shared)
+    assert isinstance(layer.init, ScopedLayerInit)
+    assert layer.init.identity is shared
+    assert tuple(layers) == ()
+    assert tuple(tools.layers(scope)) == (layer,)
+    assert tuple(tools.identities()) == (hidden_id, shared)
+    assert tuple(tools.layers()) == (tools.layer(hidden_id), layer)
+    assert tools.layer(empty) is None
+
     remove()
     assert tools.binding(scope) is binding
+    assert tools.layer(shared) is None
+    assert tuple(tools.identities(scope)) == (shared, empty)
     remove_hidden()
-    assert not tuple(all_layers.identities())
-    assert not tuple(view)
-    assert tuple(view.identities()) == (shared, empty)
+    assert not tools
+    assert not tuple(tools.identities())
 
 
 def test_first_value_query_uses_scope_and_registration_precedence() -> None:
     root = Scope(label="root")
     agent = root.fork(label="agent")
-    values = Compose(factory=ValueLayer, query=first_value)
+    values = ScopedCompose(factory=ValueLayer, query=first_value)
     remove_root = values.register(root, "root")
     remove_agent = values.register(agent, "agent")
     remove_later = values.register(agent, "later")
@@ -143,7 +156,7 @@ def test_query_follows_explicit_identity_order_then_parent() -> None:
     root = Scope(label="root")
     left = root.fork(label="left")
     right = root.fork(label="right")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     left_id, right_id = Identity(), Identity()
     values.bind(left, ScopeBinding((left_id,)))
     values.bind(right, ScopeBinding((right_id,)))
@@ -176,7 +189,7 @@ def test_query_follows_explicit_identity_order_then_parent() -> None:
 def test_mapping_query_preserves_registrations_and_uses_first_visible_key() -> None:
     root = Scope(label="root")
     child = root.fork(label="child")
-    values = Compose(factory=ValueLayer, query=merge_values)
+    values = ScopedCompose(factory=ValueLayer, query=merge_values)
     remove_root = values.register(root, {"shared": "root", "root": 1})
     remove_child = values.register(child, {"shared": "child", "child": 2})
     remove_later = values.register(child, {"shared": "later"})
@@ -190,31 +203,27 @@ def test_mapping_query_preserves_registrations_and_uses_first_visible_key() -> N
     assert values.resolve(child) == {}
 
 
-def test_compose_uses_default_query_and_per_call_override() -> None:
-    root = Scope(label="root")
-    child = root.fork(label="child")
-    values = Compose(
-        factory=ValueLayer,
-        query=lambda layers: sum(value for layer in layers for value in layer.values()),
-    )
+def test_scoped_query_selects_multiple_scopes() -> None:
+    def total(compose, left, right, *, scale):
+        return scale * sum(
+            sum(collect_values(compose, scope, local=True)) for scope in (left, right)
+        )
+
+    root = Scope()
+    child = root.fork()
+    values = ScopedCompose(factory=ValueLayer, query=total)
     values.register(root, 2)
     values.register(child, 3)
-
-    assert values.resolve(child) == 5
-    assert values.resolve(child, local=True) == 3
-    assert values.resolve(
-        child, lambda layers: [list(layer.values()) for layer in layers]
-    ) == [[3], [2]]
-    assert values.resolve(child) == 5
+    assert values.resolve(root, child, scale=10) == 50
 
 
 def test_registration_preserves_payload_and_assigns_independent_ids() -> None:
     scope = Scope()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     record = {"value": "same", "metadata": MappingProxyType({"plugin": "example"})}
     remove_first = values.register(scope, record)
     remove_second = values.register(scope, record)
-    layer = next(iter(values.layers(scope)))
+    layer = next(values.layers(scope))
     first_id, second_id = layer
     assert first_id is not second_id
     assert layer[first_id] is layer[second_id] is record
@@ -233,8 +242,8 @@ def test_registration_preserves_payload_and_assigns_independent_ids() -> None:
 
 def test_bind_shares_identity_only_in_that_compose() -> None:
     identity = Identity()
-    shared = Compose(factory=ValueLayer, query=collect_values)
-    independent = Compose(factory=ValueLayer, query=collect_values)
+    shared = ScopedCompose(factory=ValueLayer, query=collect_values)
+    independent = ScopedCompose(factory=ValueLayer, query=collect_values)
 
     left = Scope(label="left").fork()
     shared.bind(left, ScopeBinding((identity,), blocked=True))
@@ -248,12 +257,12 @@ def test_bind_shares_identity_only_in_that_compose() -> None:
     assert shared.resolve(right, local=True) == ("left", "right")
     assert independent.resolve(right) == ()
     assert tuple(shared.layers(left)) == tuple(shared.layers(right))
-    assert set(shared._buckets) == {identity}
+    assert tuple(shared.identities()) == (identity,)
 
 
 def test_binding_children_does_not_change_parent_binding() -> None:
     parent = Scope()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     values.register(parent, "parent")
     original = values.binding(parent)
     assert original is not None
@@ -282,9 +291,9 @@ def test_binding_children_does_not_change_parent_binding() -> None:
 def test_several_composes_can_bind_one_scope() -> None:
     parent = Scope(label="parent")
     tools, events, unconfigured = (
-        Compose(factory=ValueLayer, query=collect_values),
-        Compose(factory=ValueLayer, query=collect_values),
-        Compose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
     )
     tools.register(parent, "parent tool")
     events.register(parent, "parent event")
@@ -312,7 +321,7 @@ def test_several_composes_can_bind_one_scope() -> None:
 
 def test_bind_accepts_identity_lists_and_preserves_unconfigured_scopes() -> None:
     root = Scope()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     left_id, right_id = Identity(), Identity()
     left = root.fork()
     values.bind(left, left_id)
@@ -333,7 +342,7 @@ def test_bind_accepts_identity_lists_and_preserves_unconfigured_scopes() -> None
 
 def test_rebinding_does_not_move_or_revoke_existing_contributions() -> None:
     writer, reader = Scope(), Scope()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     assert values.resolve(writer) == ()
     assert values.binding(writer) is None
     remove_old = values.register(writer, "old")
@@ -354,7 +363,7 @@ def test_rebinding_does_not_move_or_revoke_existing_contributions() -> None:
 
 
 def test_empty_binding_does_not_retain_an_unreferenced_scope() -> None:
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     scope = Scope().fork()
     values.bind(scope, ScopeBinding())
     scope_ref = weakref.ref(scope)
@@ -369,7 +378,7 @@ def test_empty_binding_does_not_retain_an_unreferenced_scope() -> None:
 def test_lookup_visits_a_shared_identity_only_once() -> None:
     root = Scope(label="root")
     identity = Identity()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
 
     left = root.fork()
     values.bind(left, ScopeBinding((identity,), blocked=False))
@@ -394,7 +403,7 @@ def test_sparse_reads_see_new_bindings_without_allocating_identities(
     right = root.fork()
     unbound = Scope(parent=left)
     child = unbound.fork()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
 
     assert values.resolve(child) == ()
     values.bind(left, ScopeBinding((identity,), blocked=False))
@@ -417,7 +426,7 @@ def test_compose_retains_scope_and_value_until_exact_disposal() -> None:
     class Value:
         pass
 
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     scope = Scope()
     value = Value()
     scope_ref = weakref.ref(scope)
@@ -445,7 +454,7 @@ def test_compose_disposer_does_not_retain_an_already_removed_value() -> None:
     class Value:
         pass
 
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     scope = Scope()
     value = Value()
     value_path = weakref.ref(value)
@@ -459,38 +468,38 @@ def test_compose_disposer_does_not_retain_an_already_removed_value() -> None:
     dispose()
 
 
-def test_bucket_is_removed_after_the_last_shared_identity_entry_leaves() -> None:
-    values = Compose(factory=ValueLayer, query=collect_values)
+def test_layer_is_removed_after_the_last_shared_identity_entry_leaves() -> None:
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     identity = Identity()
     left = Scope().fork()
     values.bind(left, ScopeBinding((identity,), blocked=True))
     right = Scope().fork()
     values.bind(right, ScopeBinding((identity,), blocked=True))
     remove_left = values.register(left, "left")
-    bucket = values._buckets[identity]
+    layer = values.layer(identity)
     remove_right = values.register(right, "right")
-    assert values._buckets[identity] is bucket
+    assert values.layer(identity) is layer
     assert values.resolve(left) == ("left", "right")
 
     remove_left()
-    assert values._buckets[identity] is bucket
-    assert len(bucket.registrations) == 1
+    assert values.layer(identity) is layer
+    assert len(values) == 1
     remove_right()
-    assert not bucket.registrations
-    assert not bucket.data
-    assert not values._buckets
+    assert values.layer(identity) is None
+    assert not layer
+    assert not values
 
     remove_new = values.register(left, "new")
-    assert values._buckets[identity] is not bucket
+    assert values.layer(identity) is not layer
     remove_left()
     remove_right()
     assert values.resolve(right) == ("new",)
     remove_new()
-    assert not values._buckets
+    assert not values
 
 
 def test_compose_disposer_owns_compose_until_release() -> None:
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     compose_ref = weakref.ref(values)
     remove = values.register(Scope(), "value")
     del values
@@ -513,16 +522,16 @@ def test_layer_disposer_owns_cleanup_state_and_releases_it_after_disposal() -> N
             def dispose():
                 assert value is value_path()
                 assert scope_ref() is not None
-                assert not values._buckets
+                assert not values
                 calls.append("disposed")
 
             return dispose
 
-    values = Compose(factory=lambda _: Layer())
+    values = ScopedCompose(factory=lambda _: Layer(), query=len)
     scope, value = Scope(), Value()
     scope_ref, value_path = weakref.ref(scope), weakref.ref(value)
     dispose = values.register(scope, value)
-    layer_ref = weakref.ref(next(iter(values.layers())))
+    layer_ref = weakref.ref(next(values.layers()))
     del scope, value
     gc.collect()
     assert scope_ref() is not None
@@ -539,58 +548,26 @@ def test_layer_disposer_owns_cleanup_state_and_releases_it_after_disposal() -> N
 
 @pytest.mark.parametrize("keep_other_entry", [False, True])
 def test_registration_reuses_only_an_active_layer(keep_other_entry: bool) -> None:
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     identity = Identity()
     scope = Scope()
     values.bind(scope, identity)
     remove = values.register(scope, "old")
-    bucket = values._buckets[identity]
+    layer = values.layer(identity)
     if keep_other_entry:
         remove_other = values.register(scope, "other")
     remove()
     remove_new = values.register(scope, "new")
     if keep_other_entry:
-        assert values._buckets[identity] is bucket
+        assert values.layer(identity) is layer
         assert values.resolve(scope) == ("other", "new")
         remove_other()
     else:
-        assert not bucket.registrations
-        assert not bucket.data
-        assert values._buckets[identity] is not bucket
+        assert not layer
+        assert values.layer(identity) is not layer
     assert values.resolve(scope) == ("new",)
     remove_new()
-    assert not values._buckets
-
-
-def test_bucket_cleanup_failure_is_replayed_without_removing_a_new_bucket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    values = Compose(factory=ValueLayer, query=collect_values)
-    scope = Scope()
-    remove = values.register(scope, "old")
-    original = Compose._remove
-    error = ValueError("cleanup failed")
-    calls = []
-
-    def fail(self, registration, cleanup):
-        calls.append("cleanup")
-        original(self, registration, cleanup)
-        raise error
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Compose, "_remove", fail)
-        with pytest.raises(ValueError) as raised:
-            remove()
-    assert raised.value is error
-    assert not values._buckets
-
-    remove_new = values.register(scope, "new")
-    with pytest.raises(ValueError) as repeated:
-        remove()
-    assert repeated.value is error
-    assert calls == ["cleanup"]
-    assert values.resolve(scope) == ("new",)
-    remove_new()
+    assert not values
 
 
 def test_context_identity_cleanup_clears_value_and_preserves_new_tokens() -> None:
@@ -617,7 +594,7 @@ def test_context_identity_cleanup_clears_value_and_preserves_new_tokens() -> Non
 def test_all_values_are_explicit_and_scoped_reads_do_not_leak() -> None:
     left = Scope(label="left")
     right = Scope(label="right")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     left_id, right_id = Identity(), Identity()
     values.bind(left, ScopeBinding((left_id,)))
     values.bind(right, ScopeBinding((right_id,)))
@@ -687,7 +664,7 @@ def test_context_can_shadow_a_compose_as_an_ordinary_leaf() -> None:
     tools_ref = "tools"
     root = Context()
     root.declare({"tools": leaf(mode="register")})
-    inherited = Compose(factory=ValueLayer, query=collect_values)
+    inherited = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.register(tools_ref, inherited)
     child = root.fork(scope=root.scope.fork(label="child"))
 
@@ -696,7 +673,7 @@ def test_context_can_shadow_a_compose_as_an_ordinary_leaf() -> None:
     assert child.get(tools_ref) is inherited
     assert inherited.resolve(child.scope) == ("agent-tool", "root-tool")
 
-    isolated = Compose(factory=ValueLayer, query=collect_values)
+    isolated = ScopedCompose(factory=ValueLayer, query=collect_values)
     child.register(tools_ref, isolated)
     isolated.register(child.scope, "isolated-tool")
     assert child.get(tools_ref) is isolated
@@ -707,7 +684,7 @@ def test_context_effect_owns_contributions_to_explicit_scopes() -> None:
     hooks_ref = "hooks"
     root = Context()
     root.declare({"hooks": leaf(mode="register")})
-    hooks = Compose(factory=ValueLayer, query=collect_values)
+    hooks = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.register(hooks_ref, hooks)
     child = root.fork(scope=root.scope.fork(label="child"))
     external = Scope(label="external")
@@ -731,46 +708,109 @@ def test_context_effect_owns_contributions_to_explicit_scopes() -> None:
     root.dispose()
 
 
-def test_flattened_context_shares_compose_but_not_scope_identity() -> None:
-    path = "hooks"
-    ctx = Context()
-    ctx.declare(R)
-    hooks = Compose(factory=ValueLayer, query=collect_values)
-    ctx.set(path, hooks)
-    hooks.register(ctx.scope, "handler")
+def test_copying_composes_shares_instances_but_not_registration_ownership() -> None:
+    source = Context()
+    source.declare(R)
+    hooks = ScopedCompose(factory=ValueLayer, query=collect_values)
+    tools = SharedCompose(factory=ValueLayer, query=len)
+    source.set("hooks", hooks)
+    source.set("tools", tools)
+    source.effect(lambda: hooks.register(source.scope, "handler"))
+    source.effect(lambda: tools.register("search"))
 
     snapshot = Context()
     snapshot.declare(R)
-    snapshot.set(path, ctx.get(path))
-    assert snapshot.get(path) is hooks
-    assert hooks.resolve(ctx.scope) == ("handler",)
+    values = source.flatten()
+    for path in R:
+        snapshot.set(path, values[path])
+
+    assert snapshot.get("hooks") is hooks
+    assert hooks.resolve(source.scope) == ("handler",)
     assert hooks.resolve(snapshot.scope) == ()
+    assert snapshot.get("tools") is tools
+    assert tools.resolve() == 1
+
+    source.dispose()
+    assert hooks.resolve(source.scope) == ()
+    assert snapshot.get("tools").resolve() == 0
+    snapshot.dispose()
 
 
-def test_query_is_optional_until_resolve_and_override_does_not_set_a_default() -> None:
-    scope = Scope()
-    values = Compose(factory=ValueLayer)
-    with pytest.raises(ValueError, match="requires a query"):
-        values.resolve(scope)
-    assert not tuple(values.layers(scope))
-    assert not values._scope_bindings
-    remove = values.register(scope, None)
-    assert values.resolve(scope, lambda layers: next(iter(layers))) == next(
-        iter(values.layers(scope))
-    )
-    with pytest.raises(ValueError, match="requires a query"):
-        values.resolve(scope)
+@pytest.mark.parametrize("compose", [ScopedCompose, SharedCompose])
+def test_constructor_requires_query(compose) -> None:
+    with pytest.raises(TypeError, match="query"):
+        compose(factory=ValueLayer)
+
+
+class CheckedLayer(ValueLayer):
+    def register(self, registration, /, value):
+        if value == "conflict":
+            raise ValueError("conflicting registration")
+        return super().register(registration, value)
+
+
+def test_shared_compose_has_one_lazy_layer_and_unique_tokens() -> None:
+    def collect(compose, *, local):
+        assert compose is values
+        layer = compose.layer
+        return (local,) if layer is None else (local, *layer.values())
+
+    values = SharedCompose(factory=CheckedLayer, query=collect)
+    assert values.layer is None and not values
+    assert values.resolve(local="empty") == ("empty",)
+    with pytest.raises(ValueError, match="conflict"):
+        values.register("conflict")
+    assert values.layer is None and len(values) == 0
+    first = values.register("same")
+    layer = values.layer
+    assert isinstance(layer.init, ComposeLayerInit)
+    assert not isinstance(layer.init, ScopedLayerInit)
+    second = values.register(value="same")
+    with pytest.raises(ValueError, match="conflict"):
+        values.register("conflict")
+    assert values.layer is layer
+    assert len(values) == 2
+    a, b = layer
+    assert isinstance(a, ComposeRegistration) and isinstance(b, ComposeRegistration)
+    assert not isinstance(a, ScopedRegistration)
+    assert a != b
+    assert values.resolve(local="prefix") == ("prefix", "same", "same")
+    first()
+    first()
+    assert list(layer) == [b]
+    assert len(values) == 1
+    assert values.resolve(local="after") == ("after", "same")
+    second()
+    assert not layer
+    assert not values and values.layer is None
+    layer_ref = weakref.ref(layer)
+    del layer
+    gc.collect()
+    assert layer_ref() is None
+    remove = values.register("replacement")
+    assert values.resolve(local="after") == ("after", "replacement")
     remove()
+
+
+def test_shared_query_receives_query_as_a_business_argument() -> None:
+    def search(compose, *, query):
+        return compose.layer, query
+
+    def unused(init: ComposeLayerInit):
+        pytest.fail("A query must not allocate a layer.")
+
+    values = SharedCompose(factory=unused, query=search)
+    assert values.resolve(query="name") == (None, "name")
 
 
 def test_visible_containers_are_live_but_collect_is_a_snapshot() -> None:
     scope = Scope()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     remove_first = values.register(scope, "first")
-    layer = next(iter(values.layers(scope)))
+    layer = next(values.layers(scope))
     snapshot = values.resolve(scope)
     remove_second = values.register(scope, "second")
-    assert next(iter(values.layers(scope))) is layer
+    assert next(values.layers(scope)) is layer
     assert tuple(layer.values()) == ("first", "second")
     assert snapshot == ("first",)
     remove_first()
@@ -782,7 +822,7 @@ def test_visible_containers_are_live_but_collect_is_a_snapshot() -> None:
 def test_query_can_stop_before_reading_parent_bindings() -> None:
     parent = Scope()
     child = parent.fork()
-    values = Compose(factory=ValueLayer, query=first_value)
+    values = ScopedCompose(factory=ValueLayer, query=first_value)
     values.register(parent, "parent")
     values.register(child, "child")
 
@@ -799,43 +839,37 @@ def test_query_can_stop_before_reading_parent_bindings() -> None:
 def test_factory_is_lazy_and_registration_failure_does_not_leave_a_bucket() -> None:
     created = []
 
-    class CheckedLayer(ValueLayer):
-        def register(self, registration, /, value):
-            if value == "conflict":
-                raise ValueError("conflicting registration")
-            return super().register(registration, value)
-
     def factory(init):
         data = CheckedLayer(init)
         created.append(data)
         return data
 
-    values = Compose(factory=factory)
+    values = ScopedCompose(factory=factory, query=len)
     scope = Scope()
     assert tuple(values.layers(scope)) == ()
     assert created == []
     with pytest.raises(ValueError, match="conflicting"):
         values.register(scope, "conflict")
     assert len(created) == 1
-    assert not values._buckets
+    assert not values
     remove = values.register(scope, "accepted")
     with pytest.raises(ValueError, match="conflicting"):
         values.register(scope, "conflict")
     assert len(created) == 2
-    assert tuple(next(iter(values.layers(scope))).values()) == ("accepted",)
+    assert tuple(next(values.layers(scope)).values()) == ("accepted",)
     assert len(values) == 1
     remove()
-    assert not values._buckets
+    assert not values
 
 
 def test_factory_failure_does_not_publish_data() -> None:
     def factory(_):
         raise ValueError("factory failed")
 
-    values = Compose(factory=factory)
+    values = ScopedCompose(factory=factory, query=len)
     with pytest.raises(ValueError, match="factory failed"):
         values.register(Scope(), 1)
-    assert not values._buckets
+    assert not values
     assert len(values) == 0
 
 
@@ -857,21 +891,23 @@ def test_custom_container_can_aggregate_zero_while_registrations_remain_live() -
 
             return dispose
 
-    values = Compose(
+    values = ScopedCompose(
         factory=lambda _: Total(),
-        query=lambda layers: sum(layer.amount for layer in layers),
+        query=lambda compose, scope: sum(
+            layer.amount for layer in compose.layers(scope)
+        ),
     )
     scope = Scope()
     remove_positive = values.register(scope, 3)
     remove_negative = values.register(scope, -3)
-    layer = next(iter(values.layers(scope)))
+    layer = next(values.layers(scope))
     assert values.resolve(scope) == 0
     assert len(values) == 2
     remove_positive()
     assert values.resolve(scope) == -3
-    assert next(iter(values.layers(scope))) is layer
+    assert next(values.layers(scope)) is layer
     remove_negative()
-    assert not values._buckets
+    assert not values
     assert len(values) == 0
 
 
@@ -888,9 +924,11 @@ def test_custom_storage_controls_order_and_deletes_exact_duplicates() -> None:
 
             return dispose
 
-    values = Compose(
+    values = ScopedCompose(
         factory=lambda _: OrderedLayer(),
-        query=lambda layers: tuple(value for layer in layers for _, value in layer),
+        query=lambda compose, scope: tuple(
+            value for layer in compose.layers(scope) for _, value in layer
+        ),
     )
     scope = Scope()
     remove_first = values.register(scope, "same")
@@ -906,34 +944,43 @@ def test_custom_storage_controls_order_and_deletes_exact_duplicates() -> None:
     assert len(values) == 0
 
 
-def test_custom_disposer_failure_is_shared_without_repeating_cleanup() -> None:
+@pytest.mark.parametrize("shared", [False, True])
+def test_cleanup_failure_is_replayed_without_touching_a_replacement(
+    shared: bool,
+) -> None:
     calls = []
     error = ValueError("custom cleanup failed")
 
     class FailingLayer(ValueLayer):
         def register(self, registration, /, value):
-            cleanup = super().register(registration, value)
+            self[registration] = value
 
             def dispose():
-                calls.append(registration)
-                cleanup()
+                assert not values
+                calls.append(self.pop(registration))
                 raise error
 
             return dispose
 
-    values = Compose(factory=FailingLayer)
-    scope = Scope()
-    dispose = values.register(scope, "old")
+    if shared:
+        values = SharedCompose(factory=FailingLayer, query=len)
+        origin = ()
+    else:
+        values = ScopedCompose(factory=FailingLayer, query=len)
+        origin = (Scope(),)
+
+    dispose = values.register(*origin, "old")
     with pytest.raises(ValueError) as first:
         dispose()
     assert first.value is error
-    assert not values._buckets
-    values.register(scope, "new")
-    with pytest.raises(ValueError) as second:
+    assert not values
+    values.register(*origin, "new")
+    with pytest.raises(ValueError) as repeated:
         dispose()
-    assert second.value is error
-    assert len(calls) == 1
-    assert tuple(next(iter(values.layers(scope))).values()) == ("new",)
+    assert repeated.value is error
+    assert calls == ["old"]
+    layer = values.layer if shared else next(values.layers())
+    assert tuple(layer.values()) == ("new",)
 
 
 def test_custom_keyed_storage_looks_up_one_name_and_restores_hidden_contributions() -> (
@@ -954,16 +1001,16 @@ def test_custom_keyed_storage_looks_up_one_name_and_restores_hidden_contribution
 
             return dispose
 
-    def find_search(layers):
-        for layer in layers:
-            entries = layer.by_name.get("search")
+    def find(compose, scope, name):
+        for layer in compose.layers(scope):
+            entries = layer.by_name.get(name)
             if entries:
                 return next(iter(entries.values()))
-        raise LookupError("search")
+        raise LookupError(name)
 
-    tools = Compose(
+    tools = ScopedCompose(
         factory=lambda _: NamedLayer(),
-        query=find_search,
+        query=find,
     )
     root = Scope()
     child = root.fork()
@@ -971,14 +1018,14 @@ def test_custom_keyed_storage_looks_up_one_name_and_restores_hidden_contribution
     remove_other = tools.register(root, "unrelated", "other")
     remove_child = tools.register(child, name="search", value="child")
     remove_later = tools.register(child, "search", value="later")
-    assert tools.resolve(child) == "child"
+    assert tools.resolve(child, "search") == "child"
     remove_child()
-    assert tools.resolve(child) == "later"
+    assert tools.resolve(child, "search") == "later"
     remove_later()
-    assert tools.resolve(child) == "root"
+    assert tools.resolve(child, "search") == "root"
     remove_root()
     with pytest.raises(LookupError, match="search"):
-        tools.resolve(child)
+        tools.resolve(child, "search")
     assert len(tools) == 1
     remove_other()
     assert not tuple(tools.layers())
@@ -1000,13 +1047,13 @@ def test_layer_can_register_without_a_value_and_accept_framework_names_as_option
 
             return dispose
 
-    values = Compose(factory=lambda _: Flags(enabled=True))
+    values = ScopedCompose(factory=lambda _: Flags(enabled=True), query=len)
     scope = Scope()
     remove_empty = values.register(scope)
     remove_options = values.register(
         scope, scope="business scope", registration="business registration"
     )
-    layer = next(iter(values.layers(scope)))
+    layer = next(values.layers(scope))
     assert layer.enabled
     assert list(layer.options.values()) == [
         {},

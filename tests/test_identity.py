@@ -6,7 +6,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, Scope, ScopeBinding, leaf
+from slyme.context import Context, Identity, Scope, ScopeBinding, ScopedCompose, leaf
 from slyme.context.store import _MISSING, _ScopedEntry
 from tests.compose_helpers import ValueLayer, collect_values
 
@@ -95,7 +95,7 @@ def test_empty_binding_stops_lookup_without_any_identity_data(level: str) -> Non
 def test_compose_barriers_survive_empty_buckets(level: str) -> None:
     root = Scope()
     identity = Identity(blocked=level == "identity")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     values.register(root, "parent")
     config = ScopeBinding((identity,), blocked=level == "scope")
     left = root.fork()
@@ -122,7 +122,7 @@ def test_compose_barriers_survive_empty_buckets(level: str) -> None:
 def test_compose_deduplicates_shared_data_but_still_checks_each_scope_barrier() -> None:
     root = Scope()
     identity = Identity()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     right = root.fork()
     values.bind(right, ScopeBinding((identity,), blocked=True))
     left = right.fork()
@@ -155,8 +155,8 @@ def test_identity_configuration_is_shared_but_data_is_container_local() -> None:
     left.set("value", "left")
     assert not right.exists("value")
     first, second = (
-        Compose(factory=ValueLayer, query=collect_values),
-        Compose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
     )
     first_scope = scope.fork()
     first.bind(first_scope, ScopeBinding((identity,), blocked=True))
@@ -175,7 +175,7 @@ def test_fresh_scope_plugin_reload_releases_contributions_and_payloads() -> None
     root = Context()
     root.declare({"service": leaf(mode="register"), "state": leaf()})
     root.register("service", "default")
-    hooks = Compose(factory=ValueLayer, query=collect_values)
+    hooks = ScopedCompose(factory=ValueLayer, query=collect_values)
     closed: list[int] = []
     for generation in range(20):
         plugin = root.derive(bindings={"service": ScopeBinding(blocked=True)})

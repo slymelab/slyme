@@ -9,14 +9,15 @@ compositions are installed separately for each root Context.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from slyme.tree import TreeRules
 from slyme.tree.common import DATA_RULES
 
-from .compose import Compose, ComposeRegistration
+from .compose import ComposeRegistration, ScopedCompose
+from .scope import Scope
 from .store import leaf
 
 if TYPE_CHECKING:
@@ -52,13 +53,6 @@ class TreeLayer:
 
         return dispose
 
-    @staticmethod
-    def merge(layers: Iterable[TreeLayer]) -> TreeRules:
-        """Merge registered Tree rules in visible layer and registration order."""
-        return TreeRules.merge(
-            tuple(rule for layer in layers for rule in layer.rules.values())
-        )
-
 
 @dataclass
 class TypeLayer(Generic[_T]):
@@ -81,14 +75,26 @@ class TypeLayer(Generic[_T]):
 
         return dispose
 
-    @staticmethod
-    def merge(layers: Iterable[TypeLayer[_T]]) -> dict[type, _T]:
-        """Snapshot visible entries, keeping the first value for each class."""
-        result: dict[type, _T] = {}
-        for layer in layers:
-            for cls, value in layer.entries.items():
-                result.setdefault(cls, value)
-        return result
+
+def _resolve_tree(
+    compose: ScopedCompose[TreeLayer, Any], scope: Scope, *, local: bool = False
+) -> TreeRules:
+    """Merge Tree rules in visible layer and registration order."""
+    layers = compose.layers(scope, local=local)
+    return TreeRules.merge(
+        tuple(rule for layer in layers for rule in layer.rules.values())
+    )
+
+
+def _resolve_types(
+    compose: ScopedCompose[TypeLayer[_T], Any], scope: Scope, *, local: bool = False
+) -> dict[type, _T]:
+    """Keep the first visible value for each exact class."""
+    result: dict[type, _T] = {}
+    for layer in compose.layers(scope, local=local):
+        for cls, value in layer.entries.items():
+            result.setdefault(cls, value)
+    return result
 
 
 def _declare_defaults(ctx: Context) -> None:
@@ -116,11 +122,11 @@ def _install_defaults(ctx: Context) -> None:
 
     from .inspection import CONTEXT_INSPECTION_TREE_RULES
 
-    data = Compose(factory=lambda _: TreeLayer(), query=TreeLayer.merge)
-    evaluators: Compose[
-        TypeLayer[BatchEvaluatorFunc], dict[type, BatchEvaluatorFunc]
-    ] = Compose(factory=lambda _: TypeLayer(), query=TypeLayer.merge)
-    inspection_rules = Compose(factory=lambda _: TreeLayer(), query=TreeLayer.merge)
+    data = ScopedCompose(factory=lambda _: TreeLayer(), query=_resolve_tree)
+    evaluators: ScopedCompose[TypeLayer[BatchEvaluatorFunc], Any] = ScopedCompose(
+        factory=lambda _: TypeLayer(), query=_resolve_types
+    )
+    inspection_rules = ScopedCompose(factory=lambda _: TreeLayer(), query=_resolve_tree)
     ctx.register("$.tree.data.rules", data)
     ctx.register("$.eval.handlers", evaluators)
     ctx.register("$.inspection.tree_rules", inspection_rules)

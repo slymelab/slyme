@@ -3,7 +3,7 @@
 ## Value-producing and effectful Nodes
 
 ```python
-from slyme.context import Compose, Context, Scope, leaf
+from slyme.context import Context, Scope, ScopedCompose, leaf
 from slyme.node import Node, node, sequential_exec, wrap
 
 
@@ -67,9 +67,11 @@ agent_ctx = root_ctx.fork(scope=agent_scope)
 
 remove_request = agent_ctx.register("request.id", "request-1")
 
-tools = Compose(
+tools = ScopedCompose(
     factory=lambda _: ValueLayer(),
-    query=lambda layers: tuple(value for layer in layers for value in layer.values()),
+    query=lambda compose, scope: tuple(
+        value for layer in compose.layers(scope) for value in layer.values()
+    ),
 )
 root_ctx.register("tools", tools)
 root_ctx.effect(lambda: tools.register(root_ctx.scope, "read"))
@@ -78,6 +80,7 @@ remove_agent = agent_ctx.effect(
 )
 
 assert tools.resolve(agent_ctx.scope) == ("shell", "read")
+assert len(tools) == 2
 
 remove_agent()
 remove_request()
@@ -87,7 +90,11 @@ root_ctx.dispose()
 
 Context reads expand each target's ordered Identity list, then its single Scope parent, deduplicating by first occurrence. `ScopeBinding((local, shared, fallback))` writes only to `local`; `local=True` reads only that first Identity. `Identity.blocked` stops lookup after that Identity; `ScopeBinding.blocked` stops parent fallback after the entire list, even for empty or repeated Identities. `ScopeBinding()` creates a private first Identity. `ctx.derive(bindings={path: binding})` configures a new owned child; binding values accept ScopeBinding, Identity, or Iterable[Identity]; non-ScopeBinding values are passed to `ScopeBinding(...)`. `ScopeBinding` accepts a single Identity or an iterable of Identities; its `identities` attribute is always a tuple, deduplicated by object identity in first-occurrence order and truncated after the first blocked Identity. Equality compares this normalized tuple and the binding’s `blocked` flag. ScopeBinding objects are immutable and nonempty. `binding.identity` is the write Identity, stored at construction from `binding.identities[0]`; only `identities` and `blocked` are constructor inputs. `ctx.fork()` shares `ctx.scope`; `ctx.derive()` creates a child Scope. Use `ctx.fork(scope=scope.fork())` for another visibility parent within the root Scope tree. Unselected fields inherit from that parent, not the providers of imported identities. `Context.register()` rejects an existing value only at the first Identity. Contexts sharing that Identity share the same slot within this field and application root. No Context CRUD method accepts a separate `scope=` argument.
 
-`Compose(factory=..., query=...)` creates one layer per active Identity. Layers implement synchronous `register(registration, /, *args, **kwargs)` returning a synchronous disposer. The factory receives a `ComposeLayerInit` whose `identity` identifies the writable layer. Each unique token is a `ComposeRegistration` carrying the contributing Scope and ScopeBinding. Queries receive a `ComposeView`: iterate layers directly, use `items()` for Identity/layer pairs or `identities()` for visible bindings. Compose owns registration bookkeeping, invokes each layer disposer at most once, and removes the layer after its final registration. Register through Compose rather than directly on its layers. `layers(scope)` exposes live layers in explicit Identity and parent order, `layers()` enumerates all active layers, and `resolve(scope, query=None)` applies the default or a per-call query. Keep cross-layer validation outside the layer. Metadata and registration options belong to the application layer's interface.
+`Compose` is a protocol for `register` and `resolve`. Choose `ScopedCompose` for one layer per active Identity. Its `factory(init)` receives a `ScopedLayerInit` with the write Identity in `init.identity`. The layer receives a `ScopedRegistration` with the original Scope and binding. Use `identities(scope)` for the lookup route including empty slots, `layer(identity)` for direct lookup and `layers(scope)` for a single pass over live layers. Without a Scope, `identities()` and `layers()` enumerate active layers only. Use `ctx.identities(path, scope=None, local=False)` to inspect the corresponding route for a declared leaf.
+
+Choose `SharedCompose` for a single layer: `factory(init)` receives a `ComposeLayerInit`, `register(...)` takes no Scope, and the read-only `layer` property is `None` while empty. A factory accepting `ComposeLayerInit` works with both implementations because `ScopedLayerInit` extends it. Both implementations accept a layer with synchronous `register(registration, /, *args, **kwargs)` taking the base `ComposeRegistration` token and returning an exact synchronous disposer. Register through the Compose, not directly on a layer. It calls each disposer at most once and removes the layer after its final registration. Keep cross-layer validation outside the layer. Metadata and registration options belong to the application layer's interface.
+
+Both constructors require `factory` and `query`. `compose.resolve(*args, **kwargs)` calls `query(compose, *args, **kwargs)` without reserving any keywords. The query chooses whether to accept a Scope or a `local` option.
 
 Root Contexts install `TreeLayer` and `TypeLayer` compositions from `slyme.context.default`. Their static `merge()` methods produce snapshots. Within one Identity, the same exact class cannot be registered twice; after withdrawal it can be registered again. Child layers can override inherited handlers without modifying the parent.
 
@@ -103,7 +110,7 @@ A parent strongly owns its child Contexts. Each Context processes directly owned
 
 Effect setup and cleanup must not reenter disposal of themselves, their owning Context, or an ancestor, or wait for disposal that includes them. Lifecycle does not check for reentry or wait cycles.
 
-Use `ctx.effect(lambda: ctx.get(path).register(target_scope, value))` when a Compose stored at `path` should receive a lifecycle-owned contribution. `ctx.get(path)` selects the Compose through the Context's bound Scope; `target_scope` explicitly selects where to store the contribution. The calling Context owns cleanup regardless of the target Scope. Direct `compose.register(scope, value)` remains available when the caller will manage its returned disposer itself. Use `ctx.bind(path, binding)` to rebind one scoped leaf and `compose.bind(scope, binding)` to select contribution layers. The `bindings` mapping on construction, `fork()` and `derive()` accepts only path keys. Pass `None` to remove a local binding. Routes belong to the Scope, not the Context that sets them. For a scoped Context registration, withdraw it before unbinding or changing its first Identity on the writing Scope, including via `fork(bindings=...)`. The writer can change fallback Identities and `blocked`; other Scopes can switch away from the shared Identity. Existing contributions stay at their original Identity.
+Use `ctx.effect(lambda: ctx.get(path).register(target_scope, value))` when a `ScopedCompose` stored at `path` should receive a lifecycle-owned contribution. `ctx.get(path)` selects the Compose through the Context's bound Scope; `target_scope` explicitly selects where to store the contribution. The calling Context owns cleanup regardless of the target Scope. Direct `compose.register(scope, value)` remains available when the caller will manage its returned disposer itself. Use `ctx.bind(path, binding)` to rebind one scoped leaf and `compose.bind(scope, binding)` to select contribution layers. The `bindings` mapping on construction, `fork()` and `derive()` accepts only path keys. Pass `None` to remove a local binding. Routes belong to the Scope, not the Context that sets them. For a scoped Context registration, withdraw it before unbinding or changing its first Identity on the writing Scope, including via `fork(bindings=...)`. The writer can change fallback Identities and `blocked`; other Scopes can switch away from the shared Identity. Existing contributions stay at their original Identity.
 
 ## Higher-order Nodes
 

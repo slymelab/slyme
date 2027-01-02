@@ -10,7 +10,6 @@ from tests.compose_helpers import ValueLayer, collect_values
 from typing_extensions import assert_type
 
 from slyme.context import (
-    Compose,
     Config,
     ContainerConfig,
     Context,
@@ -21,6 +20,7 @@ from slyme.context import (
     LeafConfig,
     Metadata,
     ScopeBinding,
+    ScopedCompose,
     container,
     leaf,
 )
@@ -62,9 +62,7 @@ def check_types(ctx: Context, store: _Store, mapping: Mapping[str, Any]) -> None
     assert_type(ctx.flatten("group"), dict[str, Any])
     assert_type(ctx.flatten("group", local=True), dict[str, Any])
     identity = Identity("shared", blocked=True)
-    values: Compose[ValueLayer[str], tuple[str, ...]] = Compose(
-        factory=ValueLayer[str], query=collect_values
-    )
+    values = ScopedCompose(factory=ValueLayer[str], query=collect_values)
     assert_type(ctx.fork(), Context)
     assert_type(ctx.fork(scope=ctx.scope), Context)
     assert_type(ctx.fork(bindings={"value": identity}), Context)

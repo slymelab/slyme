@@ -24,10 +24,10 @@ assert any(obj.get("value") == "input.message" for obj in objects)
 
 ## 选择规则
 
-规则由调用方提供。`$.inspection.tree_rules`对应根 Context 持有的 Compose，按 Scope 合并 `TreeRules` 贡献。调用前解析一次规则即可。自省本身不接收 Context，也不隐式添加默认规则。
+规则由调用方提供。`$.inspection.tree_rules` 对应根 Context 持有的 `ScopedCompose`，按 Scope 合并 `TreeRules` 贡献。调用前解析一次规则即可。自省本身不接收 Context，也不隐式添加默认规则。
 
 - 框架规则展开 Node 的 `func`、`params`、`metadata`、`inject_ctx` 和 `result_to`，Auto 的 `value`，以及标准容器和 Tree 键。
-- Context 展示释放模式、子 Context、Scope 和条目定义（`slyme.entry_def`），不展示存储的值。ContextView 只展示路径。Compose 只展示类型 `slyme.compose`，没有子项。
+- Context 展示释放模式、子 Context、Scope 和条目定义（`slyme.entry_def`），不展示存储的值。ContextView 只展示路径。两种 Compose 只展示类型 `slyme.scoped_compose` 或 `slyme.shared_compose`，没有子项。
 - 不使用 Context 时，可用 `slyme.inspection.common.COMMON_INSPECTION_TREE_RULES` 描述标量、容器和 Tree 键。用 `TreeRules.merge((custom, rules))` 扩展规则快照时，同一精确类型采用第一个处理器。未注册的对象视为叶子。
 
 每个对象只调用一次 `flatten_one`。可用 `TreeResolver` 覆盖分派，但不接受需要路径的 `takes_aux=True`，因为共享对象可能有多个父级。处理器和 resolver 是普通的同步 Python 代码，应避免副作用。

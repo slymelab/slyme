@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, ScopeBinding, leaf
+from slyme.context import Context, Identity, ScopeBinding, ScopedCompose, leaf
 from slyme.execution import await_result
 from tests.compose_helpers import ValueLayer, collect_values
 
@@ -88,7 +88,7 @@ def test_fork_uses_path_bindings_and_prebound_compose_before_creating_facet() ->
     root.set("shared", "root")
     root.set("hidden", "root")
     root.set("inherited", "root")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.effect(lambda: values.register(root.scope, "root"))
     shared = Identity()
     composed = Identity(blocked=True)
@@ -124,7 +124,7 @@ def test_fork_uses_path_bindings_and_prebound_compose_before_creating_facet() ->
 def test_fork_factory_failure_releases_bindings_without_affecting_peers() -> None:
     root = Context()
     root.declare({"value": leaf()})
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     shared, local = Identity(), Identity()
     peer = root.derive(bindings={"value": shared})
     values.bind(peer.scope, shared)

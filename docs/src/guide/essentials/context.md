@@ -207,9 +207,10 @@ Withdrawing the final declaration or disposing the root Context clears the slot.
 
 ### Framework configuration
 
-`context/default.py` installs register-mode Composes at the root for Tree traversal, evaluation, and inspection. Use `ctx.get("$.tree.data.rules")` for traversal and `ctx.get("$.eval.handlers")` for evaluation. See [Inspection](../slyme-in-depth/inspection.md) for `$.inspection.tree_rules`. Root lifetime owns these values and their default contributions; there is no mutable process-global registry.
+`context/default.py` installs register-mode `ScopedCompose` providers at the root for Tree traversal, evaluation, and inspection. Use `ctx.get("$.tree.data.rules")` for traversal and `ctx.get("$.eval.handlers")` for evaluation. See [Inspection](../slyme-in-depth/inspection.md) for `$.inspection.tree_rules`. Root lifetime owns these values and their default contributions; there is no mutable process-global registry.
 
 The three built-in paths use `leaf(mode="register", scoped=False)`.
+The store shares the provider instance, not the visibility of its contributions.
 To isolate contributions without replacing the provider, create a child with
 `child = ctx.derive()`, then call `ctx.get(path).bind(child.scope, ScopeBinding(blocked=True))`.
 Do not bind the path itself. See [Tree rules](../slyme-in-depth/tree-in-slyme.md).
@@ -292,7 +293,7 @@ share Context data, even if they use the same Scope or Identity objects.
 ### Explicit storage routes
 
 `Identity(label=None, blocked=False)` names a storage slot within one Context
-field or one Compose. Sharing requires the same Identity object, not an equal
+field or one `ScopedCompose`. Sharing requires the same Identity object, not an equal
 label. `ScopeBinding(identities=(...), blocked=False)` gives an ordered, nonempty
 tuple of Identities for that target:
 
@@ -318,17 +319,23 @@ but a Scope can replace its binding. A first write on an unbound Scope
 creates a private binding. Reads do not create bindings or storage.
 
 Use `ctx.binding(path, scope=None)` for a declared leaf (path) and
-`compose.binding(scope)` for a Compose. Both return the immutable binding for
+`compose.binding(scope)` for a `ScopedCompose`. Both return the immutable binding for
 that exact Scope or `None`, without searching ancestors or creating storage.
 Context defaults to `ctx.scope` and always queries its own store. A binding can
 exist before the first write or after the last value or layer has been removed.
 
+`ctx.identities(path, scope=None, *, local=False)` iterates a declared leaf’s
+lookup route in order, including Identities with no value. It defaults to
+`ctx.scope` but can inspect another Scope, even one with no active Context,
+without creating bindings or retaining its data. Shared leaves always yield
+their one fixed Identity.
+
 `ctx.bind(path, binding)` changes one scoped leaf on the current Scope.
-Use `compose.bind(ctx.scope, binding)` to select contribution layers without
-replacing a Context value. An Identity alone is shorthand for `ScopeBinding((identity,))`.
+For a `ScopedCompose`, use `compose.bind(ctx.scope, binding)` to select
+contribution layers without replacing a Context value. An Identity alone is shorthand for `ScopeBinding((identity,))`.
 Construction, `fork()` and `derive()` accept `bindings={path: binding}`.
 Keys must be string paths, not Compose objects. All paths and bindings are
-checked before any are applied. If a facet needs specific Compose layers
+checked before any are applied. If a facet needs specific `ScopedCompose` layers
 during construction, create `scope = ctx.scope.fork()`, call
 `compose.bind(scope, binding)`, then use `ctx.fork(scope=scope, facet_factory=...)`.
 A root declares framework paths, applies the bindings,
@@ -471,12 +478,34 @@ Scope viewers and binding identities store their owners directly in sets. Contex
 
 ## Compose
 
-`Compose` owns registration tokens, exact withdrawal, and Scope visibility. `Compose[L, R]` describes the application-defined layer and default query result types. Its constructor accepts `factory` and an optional `query`; `factory(init)` receives a `ComposeLayerInit` carrying the writable Identity in `init.identity`.
+`Compose[P, Q, R]` is a structural protocol, not a constructor. Its two methods
+are `register(*args, **kwargs)` (signature `P`, returning a disposer) and
+`resolve(*args, **kwargs)` (signature `Q`, returning `R`). Choose a concrete
+implementation based on who should see a contribution:
 
-The public `ComposeLayer` protocol requires one synchronous method: `register(registration, /, *args, **kwargs) -> Callable[[], None]`. Its returned disposer removes exactly that registration's business data. Inheriting the protocol is optional. `compose.register(scope, /, *args, **kwargs)` selects the Identity and injects a unique token, forwarding all business arguments unchanged. The registration is a read-only `ComposeRegistration` with the original `scope` and `binding`. A factory closure can pass the owning Compose to the layer. Its registration signature determines the accepted arguments, including keyword options such as prepend/append or metadata. Capture fixed dependencies in the factory; perform cross-layer validation in an outer operation that explicitly receives Compose and Scope.
+- `ScopedCompose` stores one layer per active Identity. Its `factory(init)` takes
+  a `ScopedLayerInit` with the writable `identity`. Pass the writing Scope
+  first: `tools.register(scope, "read")`. The layer receives a unique
+  `ScopedRegistration` retaining the original `scope` and `binding`.
+- `SharedCompose` calls `factory(init)` with a `ComposeLayerInit` that has
+  no Identity. All callers share one layer.
+  Use `tools.register("read")`. Its token is a `ComposeRegistration` with
+  no Scope or binding. The read-only `tools.layer` is `None` while empty.
+
+`ScopedLayerInit` extends `ComposeLayerInit`. A factory accepting the base type
+works with both implementations. A factory requiring `init.identity` works only
+with `ScopedCompose`.
+
+A layer implements just `register(registration, /, *args, **kwargs)`, returning
+a synchronous disposer for that exact contribution. The `ComposeLayer` protocol
+does not require inheritance. A layer accepting the base token works with both
+implementations; one requiring `ScopedRegistration` works only with
+`ScopedCompose`. The layer defines the remaining business arguments, indexes
+and ordering. Capture fixed dependencies in the factory and check cross-layer
+constraints in an outer operation.
 
 ```python
-from slyme.context import Compose, Context, leaf
+from slyme.context import ComposeLayerInit, Context, ScopedCompose, SharedCompose, leaf
 
 
 class ValueLayer(dict):
@@ -489,41 +518,72 @@ class ValueLayer(dict):
         return dispose
 
 
+def make_layer(init: ComposeLayerInit) -> ValueLayer:
+    return ValueLayer()
+
+
+def collect(compose, scope, *, local=False):
+    layers = compose.layers(scope, local=local)
+    return tuple(value for layer in layers for value in layer.values())
+
+
 root = Context()
 root.declare({"tools": leaf(mode="register")})
-tools = Compose(
-    factory=lambda _: ValueLayer(),
-    query=lambda layers: tuple(value for layer in layers for value in layer.values()),
-)
+tools = ScopedCompose(factory=make_layer, query=collect)
 root.register("tools", tools)
 root.effect(lambda: tools.register(root.scope, "read"))
 
-agent = root.fork(scope=root.scope.fork(label="agent"))
+agent = root.derive()
 remove_agent = agent.effect(
     lambda: agent.get("tools").register(agent.scope, value="shell")
 )
 assert tools.resolve(agent.scope) == ("shell", "read")
 assert tools.resolve(agent.scope, local=True) == ("shell",)
-assert (
-    tools.resolve(agent.scope, lambda layers: sum(len(layer) for layer in layers)) == 2
-)
+assert len(tools) == 2
+assert tools.resolve(root.scope) == ("read",)
+
+
+def collect_shared(compose):
+    layer = compose.layer
+    return () if layer is None else tuple(layer.values())
+
+
+shared = SharedCompose(factory=make_layer, query=collect_shared)
+remove = shared.register("log")
+assert shared.resolve() == ("log",)
+remove()
+assert shared.resolve() == ()
 
 remove_agent()
 agent.dispose()
 root.dispose()
 ```
 
-`resolve(scope)` applies the constructor's query; `resolve(scope, query)` overrides it for that call and may return another type. With no default, callers must supply a query; otherwise resolve raises ValueError. Queries combine visible layers; each layer controls its own storage, indexes, and local ordering.
+Both constructors require `factory` and `query`.
+`compose.resolve(*args, **kwargs)` calls `query(compose, *args, **kwargs)`
+without reserving any keywords. In the example, `collect` accepts a Scope
+and `local`, while `collect_shared` needs no extra arguments. To run a different
+query, call it directly as `other_query(compose, ...)`.
 
-`layers(scope)` returns the same kind of live, reiterable `ComposeView` a query receives. Iterating yields layers. Use `view.items()` for Identity/layer pairs and `view.identities()` for visible Identities, including empty bindings. An unscoped view lists only Identities with live registrations. It expands each binding's Identity list before its parent Scope and yields each Identity once. `local=True` selects only the current Scope's first Identity. An Identity barrier applies after that item; a binding barrier applies after its entire list, including empty layers and repeated Identities. `layers()` without a Scope enumerates all active layers; `local=True` requires a Scope. Reads never create layers or bindings.
+For a `ScopedCompose`, choose how to read the layers:
+
+- `identities(scope)` follows the lookup route, including empty Identities.
+  It expands each binding before its parent and yields each Identity once,
+  respecting both Identity and binding barriers. `local=True` selects only
+  the current Scope's first Identity.
+- `layer(identity)` looks up a layer directly, returning `None` if absent.
+- `layers(scope)` returns a lazy, single-pass iterator over existing layers
+  in route order. Call it again for another pass. Without a Scope, `identities()`
+  and `layers()` list all active layer keys and layers respectively.
+  `local=True` requires a Scope. None of these reads creates a binding or layer.
 
 Do not structurally mutate a Compose during query iteration. Snapshot selected handlers before invoking them. Snapshots retain objects but do not extend their external resources' lifetimes. Inspect application data through the layer's own interface; Compose does not reconstruct original values from an aggregate-only layer.
 
-Each successful registration keeps a unique token and its contributing Scope alive until exact disposal. Compose returns a `once()` wrapper that removes its registration record, detaches the layer if this was its final registration, invokes the layer disposer, and releases the Scope. The layer disposer needs no separate `once()` wrapper. Layer cleanup depends on live registrations, not its size, computed result, or truthiness; `len(compose)` counts registrations. A rejected registration must leave layer data unchanged. Register through Compose, not directly on layers returned by queries. Layer registration and disposal must not explicitly reenter their Compose's mutations. Arbitrary layer changes are not transactionally rolled back. Cleanup failures propagate and are replayed by repeated disposer calls without retrying.
+Each successful registration retains its unique token until exact disposal. `ScopedCompose` also retains the originating Scope. Compose returns a `once()` wrapper that removes its registration record, detaches the layer if this was its final registration, then invokes the layer disposer. The layer disposer needs no separate `once()` wrapper. Layer cleanup depends on live registrations, not its size, computed result, or truthiness; `len(compose)` counts registrations. A rejected registration must leave layer data unchanged. Register through Compose, not directly on layers returned by queries. Layer registration and disposal must not explicitly reenter their Compose's mutations. Arbitrary layer changes are not transactionally rolled back. Cleanup failures propagate and are replayed by repeated disposer calls without retrying.
 
-`compose.bind(scope, binding)` replaces a local binding without creating a Context. Pass `None` to remove it. Existing registrations remain at their original Identity until their own disposers run.
+On a `ScopedCompose`, `compose.bind(scope, binding)` replaces a local binding without creating a Context. Pass `None` to remove it. Existing registrations remain at their original Identity until their own disposers run.
 
-`ctx.effect(lambda: ctx.get(path).register(target_scope, value))` looks up the Compose using ctx.scope, selects the registration layer explicitly, and owns withdrawal even if target_scope is unrelated. The disposer retains its original Compose target if the Context leaf is replaced. Direct compose.register leaves ownership to its caller. A child Context can register a different Compose at the same Context path to obtain an independent collection.
+`ctx.effect(lambda: ctx.get(path).register(target_scope, value))` looks up the `ScopedCompose` using `ctx.scope`, selects the registration layer explicitly, and owns withdrawal even if target_scope is unrelated. The disposer retains its original Compose target if the Context leaf is replaced. Direct compose.register leaves ownership to its caller. A child Context can register a different Compose at the same Context path to obtain an independent collection.
 
 ## Structured operations and projections
 
@@ -588,4 +648,10 @@ assert mapping_leaf.flatten() == {
 assert nested_path.get("settings").flatten() == {"settings.theme": "dark"}
 ```
 
-Both methods resolve the bound Scope's effective Identity and parent view by default and accept `local=True`. A `ContextView` accepts only relative string paths for subtree access; the empty string addresses the view itself and is the default for `keys()` and `to_dict()`. Use Context directly for absolute path lookups. The view’s `flatten()` result still contains absolute store paths. Neither method copies leaf values. To materialize values into a new root, create it, declare all copied paths, then call `snapshot.set(path, value)` for each pair in `ctx.flatten("app").items()`. Select an application subtree such as `app`; all copied fields must use `assign` mode. Root flattening also includes the register-mode framework configuration. `register` fields require explicit `register()` calls on the new owner; a snapshot does not transfer ownership. A new root receives a fresh Scope by default, so contributions targeting the source Scope are not visible; explicitly reusing that Scope shares Compose visibility but still does not share Context data between roots.
+Both methods resolve the bound Scope's effective Identity and parent view by default and accept `local=True`. A `ContextView` accepts only relative string paths for subtree access; the empty string addresses the view itself and is the default for `keys()` and `to_dict()`. Use Context directly for absolute path lookups. The view’s `flatten()` result still contains absolute store paths. Neither method copies leaf values. To materialize values into a new root, create it, declare all copied paths, then call `snapshot.set(path, value)` for each pair in `ctx.flatten("app").items()`. Select an application subtree such as `app`; all copied fields must use `assign` mode. Root flattening also includes the register-mode framework configuration. `register` fields require explicit `register()` calls on the new owner; a snapshot does not transfer ownership.
+
+Copying a Compose value shares the instance, not ownership of its registrations.
+A new root's fresh Scope cannot see contributions registered on the source Scope
+in a `ScopedCompose`. Reusing the source Scope restores that visibility without
+sharing the two roots' Context stores. A `SharedCompose` exposes the same layer
+regardless of Scope.

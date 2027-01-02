@@ -147,10 +147,10 @@ Auto 独立管理全部完成后汇总的求值策略，Context 独立管理递�
 
 `leaf()` 默认使用 `mode="assign"`，允许 `set()`/`delete()`；声明 `mode="register"` 后，改用 `ctx.register(path, value)` 及其 disposer 撤销。两种模式互不允许对方的写入操作。删除 container（包括 `ctx.delete("")`）时，任何 `register` 后代都会使操作在修改数据前报错。模式约束的是绑定，而不是所存对象是否可变。分层字段的注册仍然有效时，写入它的 Scope 不得解绑或更换首个 Identity，但可以修改后备 Identity 和 `blocked`。
 
-每个根 Context 独立管理应用数据与生命周期树。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。`Context.fork()` 创建由当前 Context 管理的子 Context，默认共享当前 Scope；需要继承父级并隔离本地写入时，使用 `ctx.derive()`，等价于 `ctx.fork(scope=ctx.scope.fork())`。`Scope.fork()` 创建单 parent 子级，`Scope(parent=...)` 显式选择父级。每个字段或 Compose 可通过 `ScopeBinding((local, shared, fallback))` 指定有序 Identity 列表：第一项负责写入，读取依次查找列表及父 Scope，同一 Identity 只在首次出现时参与读取。`local=True` 只读取第一项。Identity 的 `blocked=True` 在该项之后停止查找；ScopeBinding 的 `blocked=True` 在列表之后阻断父级回退。构造 Context、调用 `ctx.fork()` 或 `ctx.derive()` 时可通过 `bindings` 传入以路径为键的映射，在根默认值写入和 facet 创建前生效。用 `ctx.bind(path, binding)` 修改单个分层字段的绑定，用 `compose.bind(ctx.scope, binding)` 修改 Compose 的绑定；传入 `None` 移除指定绑定。绑定可为 ScopeBinding、Identity 或 Iterable[Identity]。Scope 和 ScopeBinding 对象不可变，但同一 Scope 上的绑定可以替换，不自动迁移已有值和注册。`effect()` 管理同步或异步 setup 和 cleanup，`register()` 与 `declare()` 管理同步注册清理。`dispose()` 在同步完成时返回 `None`，否则返回剩余清理的 awaitable。两种情况统一使用 `await await_result(ctx.dispose())`，其中 `await_result` 从 `slyme.execution` 导入。一棵 Context 树及其可变的存储区和 Compose 对象只归属于一个线程；异步执行时也只归属于一个事件循环，框架不会通过线程身份检查主动执行这一约束。worker 线程或进程应只接收普通输入值，并把结果返回 owner 线程后再修改 Context。注册操作会返回可用于提前移除的精确 disposer：
+每个根 Context 独立管理应用数据与生命周期树。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。`Context.fork()` 创建由当前 Context 管理的子 Context，默认共享当前 Scope；需要继承父级并隔离本地写入时，使用 `ctx.derive()`，等价于 `ctx.fork(scope=ctx.scope.fork())`。`Scope.fork()` 创建单 parent 子级，`Scope(parent=...)` 显式选择父级。每个分层字段或 `ScopedCompose` 可通过 `ScopeBinding((local, shared, fallback))` 指定有序 Identity 列表：第一项负责写入，读取依次查找列表及父 Scope，同一 Identity 只在首次出现时参与读取。`local=True` 只读取第一项。Identity 的 `blocked=True` 在该项之后停止查找；ScopeBinding 的 `blocked=True` 在列表之后阻断父级回退。构造 Context、调用 `ctx.fork()` 或 `ctx.derive()` 时可通过 `bindings` 传入以路径为键的映射，在根默认值写入和 facet 创建前生效。用 `ctx.bind(path, binding)` 修改单个分层字段的绑定，用 `compose.bind(ctx.scope, binding)` 修改 `ScopedCompose` 的绑定；传入 `None` 移除指定绑定。绑定可为 ScopeBinding、Identity 或 Iterable[Identity]。Scope 和 ScopeBinding 对象不可变，但同一 Scope 上的绑定可以替换，不自动迁移已有值和注册。`effect()` 管理同步或异步 setup 和 cleanup，`register()` 与 `declare()` 管理同步注册清理。`dispose()` 在同步完成时返回 `None`，否则返回剩余清理的 awaitable。两种情况统一使用 `await await_result(ctx.dispose())`，其中 `await_result` 从 `slyme.execution` 导入。一棵 Context 树及其可变的存储区和 Compose 对象只归属于一个线程；异步执行时也只归属于一个事件循环，框架不会通过线程身份检查主动执行这一约束。worker 线程或进程应只接收普通输入值，并把结果返回 owner 线程后再修改 Context。注册操作会返回可用于提前移除的精确 disposer：
 
 ```python
-from slyme.context import Compose, Context, leaf
+from slyme.context import Context, ScopedCompose, leaf
 
 
 class ValueLayer(dict):
@@ -166,9 +166,11 @@ class ValueLayer(dict):
 R = {"hooks": leaf(mode="register")}
 root = Context()
 root.declare(R)
-hooks = Compose(
+hooks = ScopedCompose(
     factory=lambda _: ValueLayer(),
-    query=lambda layers: tuple(value for layer in layers for value in layer.values()),
+    query=lambda compose, scope: tuple(
+        value for layer in compose.layers(scope) for value in layer.values()
+    ),
 )
 root.register("hooks", hooks)
 agent = root.fork(scope=root.scope.fork(label="agent"))
@@ -176,13 +178,16 @@ agent = root.fork(scope=root.scope.fork(label="agent"))
 root.effect(lambda: hooks.register(root.scope, "root"))
 agent.effect(lambda: agent.get("hooks").register(agent.scope, "agent"))
 assert hooks.resolve(agent.scope) == ("agent", "root")
+assert len(hooks) == 2
 
 agent.dispose()
 assert hooks.resolve(root.scope) == ("root",)
 root.dispose()
 ```
 
-`Compose(*, factory, query=None)` 为每个活跃 Identity 创建一个应用定义的 Layer。`ComposeLayer` 协议只要求同步的 `register(registration, /, *args, **kwargs)` 方法，返回同步 disposer，不要求继承该协议。`factory(init)` 接收 `ComposeLayerInit`，其 `init.identity` 是写入 Identity，registration 携带登记时的 Scope 和 ScopeBinding，业务参数原样转发；由 Compose 保证每个 Layer disposer 至多执行一次，并管理登记记录和空层清理。`resolve(scope, query=None)` 使用默认或本次指定的查询函数；`layers(scope=None, local=False)` 惰性返回 Layer，不传 Scope 时返回全部活跃层。最后一次登记撤销后回收层，与层的计算结果是否为空无关。默认 Tree/Eval 层禁止在相同 Identity 内重复登记 class；覆盖继承的 handler 需要独立层。
+`Compose` 是只要求 `register` 和 `resolve` 的协议。两种实现都调用 `factory(init)`，接受 `ComposeLayerInit` 的工厂可供两者复用。`ScopedCompose` 为每个活跃 Identity 创建一层，传入的 `ScopedLayerInit` 通过 `init.identity` 提供写入目标。`register(scope, ...)` 会给 Layer 传入包含原始 Scope 和绑定的 `ScopedRegistration`。`layers(scope)` 惰性遍历可见层，`identities(scope)` 还包括空位，`layer(identity)` 直接查找指定层。对应地，`ctx.identities(path, scope=None)` 按读取顺序列出叶子字段的 Identity。只需共享一层时，使用 `SharedCompose(factory=..., query=...)`；直接 `register(...)`，用只读属性 `layer` 获取当前层，未注册时为 `None`。
+
+两种实现都要求在构造时传入 `factory` 和 `query`。`compose.resolve(*args, **kwargs)` 调用 `query(compose, *args, **kwargs)`，业务参数由查询函数决定。Layer 只需实现同步的 `register(registration, /, *args, **kwargs)` 并返回同步撤销函数。默认 Tree/Eval 层禁止在相同 Identity 内重复登记 class；覆盖继承的 handler 需要独立层。
 
 Scope viewer、共享的 Context-binding identity 和路径声明直接记录持有关系。内部登记和清理方法负责移除空的持有记录及其数据；Compose 按唯一 token 移除登记，并在最终登记撤销后删除层。只有向调用方提供显式撤销能力的操作才返回 disposer。后续登记可以复用 Scope 或 identity，但不会恢复已清除的数据。
 
@@ -194,7 +199,7 @@ Scope viewer、共享的 Context-binding identity 和路径声明直接记录持
 
 **无限可组合性：** 通过完全解耦构建任意复杂的执行流程。得益于 Tree 增强，节点 containment 关系可以直接通过原生 Python 结构表示。
 
-**显式生命周期与可见性：** Context 提供单 parent 的生命周期归属，Scope 提供独立的 单父继承与按字段导入的可见性。每个 Context 路径、结构角色和写入模式都由共享存储区中的声明确定；`flatten()` 暴露可见的路径到值映射，`Compose` 则沿 Scope 层次管理有序、可撤销的组合值。
+**显式生命周期与可见性：** Context 提供单 parent 的生命周期归属，Scope 提供独立的 单父继承与按字段导入的可见性。每个 Context 路径、结构角色和写入模式都由共享存储区中的声明确定；`flatten()` 暴露可见的路径到值映射，`ScopedCompose` 则沿 Scope 层次管理有序、可撤销的组合值。
 
 **无缝协作：** 高度解耦的节点通过显式 Context 路径与 Compose 对象通信。这允许团队独立开发功能并编写单元测试，减少“胶水代码”和深层系统耦合。
 

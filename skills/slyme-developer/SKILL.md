@@ -26,8 +26,9 @@ service method or creating another workflow builder.
 
 Use ordinary functions to assemble Nodes. A named child Node expresses a role;
 a sequence expresses an ordered extensible region. Normal loops and branches
-express control flow. Use `sequential` for a plain linear pipeline. Compose is for
-independent owners adding/removing contributions at runtime, not for a fixed list.
+express control flow. Use `sequential` for a plain linear pipeline. Use `ScopedCompose`
+for independent contributions by Scope, or `SharedCompose` for one shared layer,
+not for a fixed list.
 
 ## Public API
 

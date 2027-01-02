@@ -8,14 +8,15 @@ from __future__ import annotations
 from slyme.inspection.common import attributes
 from slyme.tree import TreeRules
 
-from .compose import Compose
+from .compose import ScopedCompose, SharedCompose
 from .core import Context, ContextView
 from .scope import Identity, Scope, ScopeBinding
 from .store import ContainerConfig, Declaration, EntryDef, LeafConfig
 
 CONTEXT_INSPECTION_TREE_RULES = TreeRules(
     {
-        Compose: attributes(type_name="slyme.compose"),
+        ScopedCompose: attributes(type_name="slyme.scoped_compose"),
+        SharedCompose: attributes(type_name="slyme.shared_compose"),
         Context: attributes(
             "dispose_mode", "children", "scope", "entry_defs", type_name="slyme.context"
         ),

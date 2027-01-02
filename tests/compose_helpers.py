@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from typing import TypeVar
+from collections.abc import Callable, Mapping
+from typing import Any, TypeVar
 
-from slyme.context import ComposeLayerInit
+from slyme.context import ComposeLayerInit, ComposeRegistration, Scope, ScopedCompose
 
 _T = TypeVar("_T")
 _K = TypeVar("_K")
 _V = TypeVar("_V")
 
 
-class ValueLayer(dict[object, _T]):
-    def __init__(self, init: ComposeLayerInit):
+class ValueLayer(dict[ComposeRegistration, _T]):
+    def __init__(self, init: ComposeLayerInit) -> None:
         super().__init__()
-        self.identity = init.identity
+        self.init = init
 
-    def register(self, registration: object, /, value: _T) -> Callable[[], None]:
+    def register(
+        self, registration: ComposeRegistration, /, value: _T
+    ) -> Callable[[], None]:
         self[registration] = value
 
         def dispose() -> None:
@@ -26,20 +28,28 @@ class ValueLayer(dict[object, _T]):
         return dispose
 
 
-def collect_values(layers: Iterable[ValueLayer[_T]]) -> tuple[_T, ...]:
-    return tuple(value for layer in layers for value in layer.values())
+def collect_values(
+    compose: ScopedCompose[ValueLayer[_T], Any], scope: Scope, *, local: bool = False
+) -> tuple[_T, ...]:
+    return tuple(
+        value
+        for layer in compose.layers(scope, local=local)
+        for value in layer.values()
+    )
 
 
-def first_value(layers: Iterable[ValueLayer[_T]]) -> _T:
-    for layer in layers:
+def first_value(compose: ScopedCompose[ValueLayer[_T], Any], scope: Scope) -> _T:
+    for layer in compose.layers(scope):
         for value in layer.values():
             return value
     raise LookupError("no value")
 
 
-def merge_values(layers: Iterable[ValueLayer[Mapping[_K, _V]]]) -> dict[_K, _V]:
+def merge_values(
+    compose: ScopedCompose[ValueLayer[Mapping[_K, _V]], Any], scope: Scope
+) -> dict[_K, _V]:
     result: dict[_K, _V] = {}
-    for layer in layers:
+    for layer in compose.layers(scope):
         for mapping in layer.values():
             for key, value in mapping.items():
                 result.setdefault(key, value)

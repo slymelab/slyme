@@ -4,7 +4,7 @@ from typing import Literal
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, Scope, ScopeBinding, leaf
+from slyme.context import Context, Identity, Scope, ScopeBinding, ScopedCompose, leaf
 from slyme.context.store import ContextPathError
 from tests.compose_helpers import ValueLayer, collect_values
 
@@ -389,8 +389,8 @@ def test_path_and_compose_bindings_share_scope_without_replacing_providers() -> 
     root.declare({"service": leaf(), "tools": leaf()})
     root.set("service", "parent service")
     tools, hooks = (
-        Compose(factory=ValueLayer, query=collect_values),
-        Compose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
+        ScopedCompose(factory=ValueLayer, query=collect_values),
     )
     root.set("tools", tools)
     root.effect(lambda: tools.register(root.scope, "parent tool"))
@@ -424,14 +424,14 @@ def test_path_and_compose_bindings_share_scope_without_replacing_providers() -> 
 def test_path_and_compose_object_targets_configure_different_storage() -> None:
     root = Context()
     root.declare({"tools": leaf()})
-    original = Compose(factory=ValueLayer, query=collect_values)
+    original = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.set("tools", original)
     root.effect(lambda: original.register(root.scope, "parent"))
     child = root.derive(bindings={"tools": ScopeBinding(blocked=True)})
     original.bind(child.scope, ScopeBinding(blocked=True))
     assert not child.exists("tools")
     assert original.resolve(child.scope) == ()
-    replacement = Compose(factory=ValueLayer, query=collect_values)
+    replacement = ScopedCompose(factory=ValueLayer, query=collect_values)
     child.set("tools", replacement)
     child.effect(lambda: replacement.register(child.scope, "replacement"))
     assert child.get("tools").resolve(child.scope) == ("replacement",)
@@ -483,7 +483,7 @@ def test_context_and_compose_bindings_keep_the_explicit_binding(
     root = Context()
     root.declare({"value": leaf()})
     root.set("value", "parent")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.effect(lambda: values.register(root.scope, "parent"))
     config = (
         ScopeBinding(blocked=True)
@@ -515,7 +515,7 @@ def test_identity_shorthand_keeps_its_policy_without_a_scope_barrier(
     root = Context()
     root.declare({"value": leaf()})
     root.set("value", "parent")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.effect(lambda: values.register(root.scope, "parent"))
     identity = Identity(blocked=blocked)
     child = root.derive(bindings={"value": identity})
@@ -574,7 +574,7 @@ def test_default_binding_falls_back_after_local_value_removal(
 
 def test_compose_bind_does_not_register_a_context_or_own_contributions() -> None:
     root = Context()
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     children = tuple(root._lifecycle._effects)
     scope = root.scope.fork()
     values.bind(scope, ScopeBinding())

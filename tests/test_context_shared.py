@@ -51,6 +51,8 @@ def test_shared_assignment_is_store_owned_and_never_indexes_scopes() -> None:
     binding = reader.binding(path)
     assert binding is not None and binding.blocked
     assert writer.binding(path) is binding
+    assert tuple(writer.identities(path)) == (binding.identity,)
+    assert tuple(reader.identities(path, Scope(), local=True)) == (binding.identity,)
     assert not reader.exists(path, local=True)
     assert root._store._entries[path] is entry
     writer.set(path, None)

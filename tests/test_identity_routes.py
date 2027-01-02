@@ -9,12 +9,12 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from slyme.context import (
-    Compose,
     Context,
     ContextPathError,
     Identity,
     Scope,
     ScopeBinding,
+    ScopedCompose,
     leaf,
 )
 from slyme.context.store import _MISSING, _ScopedEntry
@@ -47,7 +47,7 @@ def test_binding_normalizes_equivalent_routes_without_changing_the_write_target(
 
     scope = Scope()
     store = _ScopedEntry()
-    compose = Compose(factory=ValueLayer, query=collect_values)
+    compose = ScopedCompose(factory=ValueLayer, query=collect_values)
     for route in (binding, canonical):
         store.replace_binding(scope, store.binding(scope), route)
         compose.bind(scope, route)
@@ -57,6 +57,37 @@ def test_binding_normalizes_equivalent_routes_without_changing_the_write_target(
     assert compose.resolve(scope) == ("value",)
     remove()
     store.clear()
+
+
+def test_context_and_compose_expose_the_same_route_without_creating_bindings() -> None:
+    root = Context()
+    root.declare({"group": {"value": leaf()}})
+    path = "group.value"
+    compose = ScopedCompose(factory=ValueLayer, query=collect_values)
+    first, fallback, last = Identity(), Identity(), Identity(blocked=True)
+    root.bind(path, (fallback, last))
+    compose.bind(root.scope, (fallback, last))
+    child = root.derive(bindings={path: (first, fallback)})
+    scope = child.scope
+    compose.bind(scope, (first, fallback))
+    assert tuple(child.identities(path)) == (first, fallback, last)
+    assert tuple(root.identities(path, scope, local=True)) == (first,)
+    assert tuple(compose.identities(scope)) == tuple(child.identities(path))
+    assert not tuple(compose.layers(scope))
+    assert not child.exists(path)
+    child.dispose()
+    assert tuple(root.identities(path, scope)) == (first, fallback, last)
+    assert tuple(root.identities(path, scope.fork(), local=True)) == ()
+    outside = Scope()
+    assert tuple(root.identities(path, outside)) == ()
+    assert root.binding(path, outside) is None
+    with pytest.raises(ContextPathError):
+        root.identities("group")
+    with pytest.raises(ContextPathError):
+        root.identities("missing")
+    root.dispose()
+    with pytest.raises(RuntimeError, match="disposed"):
+        root.identities(path)
 
 
 def test_binding_does_not_retain_unreachable_identities() -> None:
@@ -91,7 +122,7 @@ def test_binding_consumes_iterables_only_through_the_first_barrier() -> None:
 def test_derive_accepts_iterable_bindings_for_context_and_compose() -> None:
     root = Context()
     root.declare({"value": leaf()})
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     local, shared = Identity(), Identity()
     provider = root.derive(bindings={"value": shared})
     values.bind(provider.scope, shared)
@@ -206,7 +237,7 @@ def test_barriers_in_lists_agree_between_context_and_compose(identity_blocked) -
     root = Context()
     root.declare({"value": leaf()})
     root.set("value", "root")
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     root.effect(lambda: values.register(root.scope, "root"))
     a, b = Identity(blocked=identity_blocked), Identity()
     left = root.derive(bindings={"value": a})
@@ -236,7 +267,7 @@ def test_barriers_in_lists_agree_between_context_and_compose(identity_blocked) -
 def test_compose_imports_are_read_fallbacks_and_repeated_identities_are_deduplicated() -> (
     None
 ):
-    values = Compose(factory=ValueLayer, query=collect_values)
+    values = ScopedCompose(factory=ValueLayer, query=collect_values)
     a, b = Identity(), Identity()
     parent = Scope()
     values.bind(parent, a)
@@ -264,7 +295,7 @@ def test_reordered_binding_replaces_existing_binding() -> None:
     scope = Scope()
     a, b = Identity(), Identity()
     store = _ScopedEntry()
-    compose = Compose(factory=ValueLayer, query=collect_values)
+    compose = ScopedCompose(factory=ValueLayer, query=collect_values)
     for route in ((a, b), (a, b), (b, a)):
         store.replace_binding(scope, store.binding(scope), ScopeBinding(route))
         compose.bind(scope, ScopeBinding(route))
@@ -353,7 +384,7 @@ def test_routes_match_reference_order_after_mutations(
 ) -> None:
     identities = tuple(Identity(blocked=i in blocked) for i in range(8))
     store = _ScopedEntry()
-    compose = Compose(factory=ValueLayer, query=collect_values)
+    compose = ScopedCompose(factory=ValueLayer, query=collect_values)
     owners = [Scope() for _ in identities]
     removers = {}
     for i, owner in enumerate(owners):

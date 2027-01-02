@@ -18,7 +18,7 @@ Node 对象只保存传入的关键字绑定，不分析函数签名或类型注
 4. 按 evaluator 类型批处理叶子；
 5. 使用传入的 Context 解析、重建 Auto 容器并调用用户函数，同时直接传递非 Auto 值。
 
-`str` evaluator 会按批次内的顺序为每个路径调用 `ctx.get(path)`，保留 leaf identity 和 container view；`Node` evaluator 会调用产生值的子 Node，并为每个子 Node 提供由父 Context 管理、绑定到独立 child Scope 的 Context。同步 tree 求值会按求值顺序运行子 Node。异步 tree 求值把 child 求值调度为 task：异步 child 可以在暂停点交错执行，而每个同步 child 都会在事件循环线程内持续运行至返回。两种模式下的 Scope 局部写入都保持隔离。其他 realization 类型通过 `ctx.effect()` 向 `$.eval.handlers`的 Compose 贡献，并显式指定 Scope；参见 [Tree 规则](./tree-in-slyme.md)。
+`str` evaluator 会按批次内的顺序为每个路径调用 `ctx.get(path)`，保留 leaf identity 和 container view；`Node` evaluator 会调用产生值的子 Node，并为每个子 Node 提供由父 Context 管理、绑定到独立 child Scope 的 Context。同步 tree 求值会按求值顺序运行子 Node。异步 tree 求值把 child 求值调度为 task：异步 child 可以在暂停点交错执行，而每个同步 child 都会在事件循环线程内持续运行至返回。两种模式下的 Scope 局部写入都保持隔离。其他 realization 类型通过 `ctx.effect()` 向 `$.eval.handlers` 的 `ScopedCompose` 贡献，并显式指定 Scope；参见 [Tree 规则](./tree-in-slyme.md)。
 
 `eval_tree(ctx, tree)` 与 Auto 使用同一求值逻辑。所有叶子必须匹配精确类型的求值器，否则在任何批次启动前抛出 `TypeError`。求值结果保持原对象，不递归求值。
 

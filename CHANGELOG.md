@@ -8,6 +8,29 @@ breaking changes when they are documented here.
 
 ## [Unreleased]
 
+### Scoped and shared composition (breaking)
+
+- `Compose` is now a protocol with independent registration and query signatures.
+  Replace `Compose(...)` with `ScopedCompose(...)` for Scope-based lookup.
+  Use `SharedCompose(factory=..., query=...)` for one layer, registration
+  without a Scope, and a read-only `layer` property.
+- Both implementations call `factory(init)`. Use `ComposeLayerInit` for a factory
+  that works with either. The writable `identity` now belongs to its subclass
+  `ScopedLayerInit`, supplied by `ScopedCompose`. For a no-argument layer
+  constructor, pass `factory=lambda _: Layer()`.
+- Queries receive the Compose itself, not a `ComposeView`. Move selection into
+  the query with `compose.layers(scope)`. This returns a single-pass iterator.
+  Use `compose.identities(scope)` for the full route and `compose.layer(identity)`
+  for a direct lookup. `ctx.identities(path, scope=None, *, local=False)`
+  exposes the equivalent route for a declared leaf.
+- Pass `factory` and `query` at construction. `compose.resolve(*args, **kwargs)`
+  calls `query(compose, *args, **kwargs)`. It no longer selects a query or
+  reserves any keyword arguments. Call another query directly if needed.
+- `ComposeRegistration` is a unique token. Layers requiring the original
+  Scope and binding must accept `ScopedRegistration`. Static inspection
+  distinguishes `slyme.scoped_compose` from `slyme.shared_compose` without
+  querying either.
+
 ### Declarations and string paths (breaking)
 
 - Replace `Schema` and `ContextStore` with one internal store per root.
@@ -227,8 +250,8 @@ breaking changes when they are documented here.
   operations, each with an exact disposer for optional early cleanup.
 - Added `Context.flatten(path=None, *, local=False)` for exact visible path-to-value
   leaf mappings of the root or a selected container.
-- Added `Compose` for reversible registrations in application-defined layers,
-  resolved through Scope C3 lookup and caller-supplied queries.
+- Added `ScopedCompose` and `SharedCompose` for reversible registrations in
+  application-defined layers, resolved through caller-supplied queries.
 - Added per-target identity bindings for sharing Context and Compose storage.
 - Added store-owned write modes and immutable `Identity` objects with optional
   identity-level barriers. `ScopeBinding` specifies identity and Scope-local
@@ -383,15 +406,14 @@ breaking changes when they are documented here.
 - Node and Wrapper execute directly in `__call__`, without separate `_call`
   methods or nested Wrapper continuations. Node Auto evaluation remains deferred
   to each `call_next` invocation, preserving short-circuiting and Context selection.
-- Compose accepts a layer factory and optional default query. `ComposeLayer`
-  requires synchronous `register(token, /, *args, **kwargs)` returning a synchronous
-  disposer, with no separate deletion method;
-  `Compose.register(scope, /, *args, **kwargs)` forwards business arguments and
+- Both Compose implementations require a layer factory and a query.
+  `ComposeLayer` requires synchronous `register(token, /, *args, **kwargs)`
+  returning a synchronous disposer, with no separate deletion method;
+  `ScopedCompose.register(scope, /, *args, **kwargs)` forwards business arguments and
   returns an exact, single-execution disposer that also owns registration and
-  empty-layer cleanup. `layers()` exposes live layers without reconstruction.
+  empty-layer cleanup. `ScopedCompose.layers()` exposes live layers without reconstruction.
   Default Tree/Eval layers reject duplicate exact classes within one Identity;
-  child layers can override ancestors. Their static `merge()` methods produce
-  query snapshots.
+  child layers can override ancestors. Their queries return snapshots.
 - Lifecycle owns single execution and failure replay for declaration and
   registration cleanup. Leaves enforce write modes and use registration
   tokens to protect the writing Scope and withdraw only the original value.

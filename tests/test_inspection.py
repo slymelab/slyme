@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 import pytest
 
-from slyme.context import Compose, Context, leaf
+from slyme.context import Context, ScopedCompose, SharedCompose, leaf
 from slyme.inspection import inspect
 from slyme.inspection.common import COMMON_INSPECTION_TREE_RULES
 from slyme.node import auto, node
@@ -43,16 +43,19 @@ def test_only_static_bindings_are_expanded(monkeypatch):
         task = node(forbidden)
         nested = task.auto_partial(source="input")
         graph = task.partial(x=auto([nested, nested]), text="literal").to("out")
-        provider = Compose(factory=forbidden, query=forbidden)
+        provider = ScopedCompose(factory=forbidden, query=forbidden)
+        shared = SharedCompose(factory=forbidden, query=forbidden)
         with monkeypatch.context() as patch:
             for cls, method in (
                 (Context, "get"),
                 (Context, "flatten"),
-                (Compose, "resolve"),
-                (Compose, "layers"),
+                (ScopedCompose, "resolve"),
+                (ScopedCompose, "layers"),
+                (ScopedCompose, "layer"),
+                (SharedCompose, "resolve"),
             ):
                 patch.setattr(cls, method, forbidden)
-            result = inspect([graph, ctx, provider], rules=rules)
+            result = inspect([graph, ctx, provider, shared], rules=rules)
         wire = json.dumps(result, allow_nan=False)
         assert "secret" not in wire
         objects = json.loads(wire)["objects"]
@@ -84,9 +87,10 @@ def test_only_static_bindings_are_expanded(monkeypatch):
         for definition in entries.values():
             assert objects[definition]["type"] == "slyme.entry_def"
             assert set(fields(objects, definition)) == {"config", "metadata"}
-        assert objects[top[2]] == {"type": "slyme.compose", "children": []}
+        assert objects[top[2]] == {"type": "slyme.scoped_compose", "children": []}
+        assert objects[top[3]] == {"type": "slyme.shared_compose", "children": []}
         ctx.set("input", "changed")
-        assert inspect([graph, ctx, provider], rules=rules) == result
+        assert inspect([graph, ctx, provider, shared], rules=rules) == result
         assert not ctx.exists("out")
     finally:
         ctx.dispose()
