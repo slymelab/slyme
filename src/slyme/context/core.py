@@ -12,40 +12,31 @@ from typing_extensions import TypeVar
 
 from slyme.execution import continuation, once
 
-from .compose import Compose
 from .default import _declare_defaults, _install_defaults
 from .lifecycle import Lifecycle, _Cleanup, _Disposer, _Effect
-from .schema import (
-    ContextKey,
-    ContextPathError,
-    Ref,
-    RefEntry,
-    RefLeafConfig,
-    Schema,
-    _Declaration,
-)
-from .scope import Binding, Scope, ScopeBinding, normalize_binding
+from .scope import Binding, Scope, ScopeBinding
+from .store import _CONTAINER, ContextPathError, DeclarationTree, EntryDef, _Store
 from .store import _MISSING as _STORE_MISSING
-from .store import ContextStore
 
 _T = TypeVar("_T", default=Any)
-_T2 = TypeVar("_T2")
 _F = TypeVar("_F", default=Any, covariant=True)
 _Missing = Enum("_Missing", ["MARK"])
 _MISSING = _Missing.MARK
-Bindings = Mapping[ContextKey | Compose[Any, Any], Binding]
+Bindings = Mapping[str, Binding]
 
 
 @dataclass(frozen=True, repr=False, eq=False, init=False)
 class Context(Generic[_F]):
     """Coordinate shared declarations and data with one owned Lifecycle.
 
-    Forks retain the same Schema and Store references for their entire lifetime;
-    these objects may change their contents, but cannot be replaced on a Context.
+    Forks retain the same store reference for their entire lifetime;
+    its contents can change but the store cannot be replaced on a Context.
+    Store mutations are not reentrant. Iterators and finalizers must not
+    modify the same store during a mutation, even through another Context.
     Context owns the parent/child tree; Lifecycle owns effects, disposal mode,
     and disposal state.
-    Roots install independent framework Composes under `$`. All reads, including
-    framework configuration, follow the bound Scope without a root fallback.
+    Roots install independent framework Composes under `$`. Their instances
+    are shared in the store; their contributions still follow the bound Scope.
     The optional facet is a per-Context business object, created synchronously
     and retained after disposal. It is not inherited or automatically disposed.
     """
@@ -55,8 +46,7 @@ class Context(Generic[_F]):
     root: Context = field(init=False)
     facet: _F = field(init=False)
     _children: dict[Context, _Effect] = field(init=False)
-    _schema: Schema = field(init=False)
-    _store: ContextStore = field(init=False)
+    _store: _Store = field(init=False)
     _lifecycle: Lifecycle = field(init=False)
 
     @overload
@@ -94,27 +84,32 @@ class Context(Generic[_F]):
         facet before returning. Prefer registering effects after construction;
         failure rollback cannot await asynchronous setup or cleanup.
         Roots require sequential disposal to preserve defaults during cleanup.
-        Bindings apply after root path declaration but before default writes and
-        facet construction. A child shares the parent's Scope unless given one.
+        Path bindings apply after root path declaration but before default writes
+        and facet construction. A child shares the parent's Scope unless given one.
+        An explicit child Scope must be at or below the root Context's Scope.
         """
         # Root defaults must outlive all child and user effect cleanup.
         if parent is None and dispose_mode != "sequential":
             raise ValueError("Root Context requires sequential disposal.")
         if parent is not None:
             parent._lifecycle.assert_active()
-            schema = parent._schema
+            root_scope = parent.root.scope
+            if scope is not None and not any(
+                ancestor is root_scope for ancestor in scope.lineage()
+            ):
+                raise ValueError(
+                    "Child Scope must be the root Context's Scope or its descendant."
+                )
             store = parent._store
             bound_scope = parent.scope if scope is None else scope
         else:
-            schema = Schema()
-            store = ContextStore(schema)
+            store = _Store()
             bound_scope = Scope() if scope is None else scope
 
         object.__setattr__(self, "parent", parent)
         object.__setattr__(self, "scope", bound_scope)
         object.__setattr__(self, "root", self if parent is None else parent.root)
         object.__setattr__(self, "_children", {})
-        object.__setattr__(self, "_schema", schema)
         object.__setattr__(self, "_store", store)
         object.__setattr__(
             self, "_lifecycle", Lifecycle(self, dispose_mode=dispose_mode)
@@ -129,7 +124,7 @@ class Context(Generic[_F]):
             if parent is None:
                 _declare_defaults(self)
             if bindings is not None:
-                self.bind(bindings)
+                store.install_bindings(bound_scope, bindings)
             if parent is None:
                 _install_defaults(self)
             object.__setattr__(
@@ -172,44 +167,24 @@ class Context(Generic[_F]):
         return tuple(self._children)
 
     @property
-    def entries(self) -> tuple[RefEntry[Any], ...]:
-        """Snapshot all declared entries, including containers and unset leaves."""
+    def entry_defs(self) -> Mapping[str, EntryDef]:
+        """Return a read-only snapshot including containers and unset leaves."""
         self._lifecycle.assert_readable()
-        return self._schema.entries
+        return self._store.entry_defs
 
-    def resolve(
+    def entry_def(
         self,
-        key: ContextKey[_T],
+        path: str,
         *,
         role: Literal["leaf", "container"] | None = None,
-    ) -> Ref[_T]:
-        """Return the declared Ref, independently of whether a value is installed."""
+    ) -> EntryDef:
+        """Return the read-only definition, whether or not a value is installed."""
         self._lifecycle.assert_readable()
-        return self._schema.resolve(key, role=role)
+        return self._store.entry_def(path, role=role)
 
-    def resolve_entry(
-        self,
-        key: ContextKey[_T],
-        *,
-        role: Literal["leaf", "container"] | None = None,
-    ) -> RefEntry[_T]:
-        """Return the live declaration and metadata at a path."""
-        self._lifecycle.assert_readable()
-        return self._schema.resolve_entry(key, role=role)
-
-    def resolve_entries(
-        self,
-        keys: Iterable[ContextKey[_T]],
-        *,
-        role: Literal["leaf", "container"] | None = None,
-    ) -> tuple[RefEntry[_T], ...]:
-        """Resolve all requested declarations, preserving order and duplicates."""
-        self._lifecycle.assert_readable()
-        return self._schema.resolve_entries(keys, role=role)
-
-    def declare(self, declaration: Schema | _Declaration) -> Callable[[], None]:
+    def declare(self, declaration: DeclarationTree) -> Callable[[], None]:
         """Declare shared paths with cleanup owned by this Context."""
-        return self._lifecycle.effect(lambda: self._schema.declare(declaration))
+        return self._lifecycle.effect(lambda: self._store.declare(declaration))
 
     @overload
     def effect(self, setup: Callable[[], Callable[[], None]]) -> Callable[[], None]: ...
@@ -290,173 +265,93 @@ class Context(Generic[_F]):
             facet_factory=facet_factory,
         )
 
-    def bind(self, bindings: Bindings) -> None:
-        """Replace local bindings for the selected fields and Composes.
+    def bind(self, path: str, binding: Binding) -> None:
+        """Replace a scoped leaf's local binding, or remove it with None.
 
-        None removes a local binding. Unlisted targets are unchanged. Bindings
-        belong to the Scope, not to the lifetime of the Context making the edit.
-        Rebinding does not move existing values or registrations.
+        The binding belongs to the Scope, not the Context making the edit.
+        Rebinding never moves values. Until withdrawal a registration's
+        writing Scope must keep its first Identity, but may change read fallbacks.
         """
         self._lifecycle.assert_active()
-        prepared = {}
-        for key, binding in bindings.items():
-            target = (
-                key
-                if isinstance(key, Compose)
-                else self._schema.resolve_entry(key, role="leaf")
-            )
-            prepared[target] = normalize_binding(binding)
-        for target, binding in prepared.items():
-            if isinstance(target, Compose):
-                target.bind(self.scope, binding)
-            else:
-                self._store.bind(self.scope, target, binding)
+        self._store.bind(self.scope, path, binding)
 
-    def _entry_value(
-        self,
-        entry: RefEntry[Any],
-        default: _T2 | _Missing = _MISSING,
-        *,
-        local: bool,
-    ) -> Any:
-        if isinstance(entry.config, RefLeafConfig):
-            value = self._store.get(self.scope, entry, local=local)
-            if value is not _STORE_MISSING:
-                return value
-        elif self._store.exists(self.scope, entry, local=local):
-            return ContextView(self, entry.ref.parts)
-        if default is _MISSING:
-            raise ContextPathError(
-                f"Context path {entry.ref.path!r} has no visible value."
-            )
-        return default
-
-    @overload
-    def get(self, ref: ContextKey[_T], *, local: bool = False) -> _T: ...
-    @overload
-    def get(
-        self, ref: ContextKey[_T], default: _T2, *, local: bool = False
-    ) -> _T | _T2: ...
     def get(
         self,
-        ref: ContextKey,
-        default: _T2 | _Missing = _MISSING,
+        path: str,
+        default: Any = _MISSING,
         *,
         local: bool = False,
     ) -> Any:
-        """Read a leaf or live container view; defaults apply only to missing values."""
-        entry = self.resolve_entry(ref)
-        return self._entry_value(entry, default, local=local)
+        """Read a leaf value or live container view.
 
-    def binding(
-        self, ref: ContextKey, scope: Scope | None = None
-    ) -> ScopeBinding | None:
+        Only leaf values are filtered by local or replaced by default.
+        Declared containers always return a view, even when empty.
+        """
+        self._lifecycle.assert_readable()
+        value = self._store.get(self.scope, path, local=local)
+        if value is _CONTAINER:
+            return ContextView(self, path)
+        if value is not _STORE_MISSING:
+            return value
+        if default is _MISSING:
+            raise ContextPathError(f"Context path {path!r} has no visible value.")
+        return default
+
+    def binding(self, path: str, scope: Scope | None = None) -> ScopeBinding | None:
         """Return a declared leaf's binding for this Scope or the specified Scope.
 
-        Never inherit or create a binding. A binding need not hold a value.
+        Never inherit or create a binding. A shared leaf has one fixed binding
+        for every Scope from declaration onward, even when empty.
         """
-        entry = self.resolve_entry(ref, role="leaf")
-        return self._store._binding(self.scope if scope is None else scope, entry)
+        self._lifecycle.assert_readable()
+        return self._store.binding(self.scope if scope is None else scope, path)
 
-    def exists(self, ref: ContextKey, *, local: bool = False) -> bool:
-        entry = self.resolve_entry(ref)
-        return self._store.exists(self.scope, entry, local=local)
+    def exists(self, path: str, *, local: bool = False) -> bool:
+        """Declared containers always exist; leaves require a visible value."""
+        self._lifecycle.assert_readable()
+        return self._store.exists(self.scope, path, local=local)
 
-    def keys(
-        self, ref: ContextKey | None = None, *, local: bool = False
-    ) -> Iterable[str]:
-        entry = self.resolve_entry("" if ref is None else ref, role="container")
-        parts = entry.ref.parts
-        depth = len(parts)
-        visible_names = {
-            leaf.parts[depth]
-            for leaf, _ in self._store.items(self.scope, entry, local=local)
-        }
-        return tuple(
-            name for name in self._schema._child_names(parts) if name in visible_names
-        )
+    def keys(self, path: str | None = None, *, local: bool = False) -> Iterable[str]:
+        """Return child containers and visible leaf keys in declaration order."""
+        self._lifecycle.assert_readable()
+        return self._store.keys(self.scope, "" if path is None else path, local=local)
 
     def to_dict(
-        self, ref: ContextKey | None = None, *, local: bool = False
+        self, path: str | None = None, *, local: bool = False
     ) -> dict[str, Any]:
-        """Project visible leaves into ordinary nested dictionaries without copying values."""
-        entry = self.resolve_entry("" if ref is None else ref, role="container")
-        depth = len(entry.ref.parts)
-        result: dict[str, Any] = {}
-        for leaf, value in self._store.items(self.scope, entry, local=local):
-            relative_parts = leaf.parts[depth:]
-            current = result
-            for part in relative_parts[:-1]:
-                current = current.setdefault(part, {})
-            current[relative_parts[-1]] = value
-        return result
+        """Project all containers and visible leaves without copying values."""
+        self._lifecycle.assert_readable()
+        return self._store.to_dict(
+            self.scope, "" if path is None else path, local=local
+        )
 
     def flatten(
-        self, ref: ContextKey | None = None, *, local: bool = False
-    ) -> dict[Ref[Any], Any]:
-        """Return a container's visible leaves keyed by absolute Refs; default to root."""
-        entry = self.resolve_entry("" if ref is None else ref, role="container")
-        return dict(self._store.items(self.scope, entry, local=local))
-
-    def set(self, ref: ContextKey[_T], value: _T) -> None:
-        """Assign one local value at an assign-mode leaf."""
-        self._lifecycle.assert_active()
-        entry = self._schema.resolve_entry(ref, role="leaf")
-        self._store.set(self.scope, entry, value)
-
-    def delete(self, ref: ContextKey) -> None:
-        """Delete local assignments, rejecting any register-mode descendants."""
-        self._lifecycle.assert_active()
-        entry = self._schema.resolve_entry(ref)
-        self._store.delete(self.scope, entry)
-
-    def set_many(self, updates: Mapping[ContextKey, Any]) -> None:
-        """Assign a batch after validating every path and mode, without write rollback."""
-        self._lifecycle.assert_active()
-        self._store.set_many(
-            self.scope,
-            (
-                (self._schema.resolve_entry(ref, role="leaf"), value)
-                for ref, value in updates.items()
-            ),
+        self, path: str | None = None, *, local: bool = False
+    ) -> dict[str, Any]:
+        """Return a container's visible leaves keyed by absolute paths; default to root."""
+        self._lifecycle.assert_readable()
+        return self._store.flatten(
+            self.scope, "" if path is None else path, local=local
         )
 
-    def delete_many(self, refs: Iterable[ContextKey]) -> None:
-        """Delete local assignments after validating all selected paths and modes."""
+    def set(self, path: str, value: Any) -> None:
+        """Assign the local value, or the single store-wide value for a shared leaf."""
         self._lifecycle.assert_active()
-        self._store.delete_many(
-            self.scope, (self._schema.resolve_entry(ref) for ref in refs)
-        )
+        self._store.set(self.scope, path, value)
 
-    def register(self, ref: ContextKey[_T], value: _T) -> Callable[[], None]:
+    def delete(self, path: str) -> None:
+        """Delete local and shared assignments, rejecting register-mode descendants."""
+        self._lifecycle.assert_active()
+        self._store.delete(self.scope, path)
+
+    def register(self, path: str, value: Any) -> Callable[[], None]:
         """Install an owned register-mode value and return its exact early disposer."""
         return self._lifecycle.effect(
-            lambda: self._store.register(
-                self.scope, self._schema.resolve_entry(ref, role="leaf"), value
-            )
-        )
-
-    def register_many(
-        self, registrations: Mapping[ContextKey, Any]
-    ) -> Callable[[], None]:
-        """Own a batch of registrations with one exact, idempotent early disposer.
-
-        Resolve paths and validate modes before installation. On installation
-        failure, withdraw registrations already installed by this batch. Disposal
-        runs in reverse order and attempts every cleanup even after failures.
-        """
-        return self._lifecycle.effect(
-            lambda: self._store.register_many(
-                self.scope,
-                (
-                    (self._schema.resolve_entry(ref, role="leaf"), value)
-                    for ref, value in registrations.items()
-                ),
-            )
+            lambda: self._store.register(self.scope, path, value)
         )
 
 
-@dataclass(frozen=True, repr=False)
+@dataclass(frozen=True, slots=True, repr=False)
 class ContextView:
     """Live subtree access through get, exists, keys, to_dict, and flatten.
 
@@ -464,50 +359,44 @@ class ContextView:
     Reads use the owning Context's visibility and lifecycle.
     """
 
-    _context: Context
-    _parts: tuple[str, ...]
+    context: Context
+    path: str
 
-    @property
-    def context(self) -> Context:
-        """The Context whose visibility this view follows."""
-        return self._context
-
-    @property
-    def path(self) -> str:
-        """The absolute path of this subtree."""
-        return ".".join(self._parts)
-
-    def _adjust_key(self, ref: str) -> str:
-        return ".".join((*self._parts, *Ref._split_path(ref)))
+    def _absolute_path(self, path: str) -> str:
+        if not self.path:
+            return path
+        if not path:
+            return self.path
+        return ".".join((self.path, path))
 
     def get(
         self,
-        ref: str,
-        default: _T2 | _Missing = _MISSING,
+        path: str,
+        default: Any = _MISSING,
         *,
         local: bool = False,
     ) -> Any:
-        return self._context.get(self._adjust_key(ref), default, local=local)
+        return self.context.get(self._absolute_path(path), default, local=local)
 
-    def exists(self, ref: str, *, local: bool = False) -> bool:
-        return self._context.exists(self._adjust_key(ref), local=local)
+    def exists(self, path: str, *, local: bool = False) -> bool:
+        return self.context.exists(self._absolute_path(path), local=local)
 
     def keys(
         self,
-        ref: str = "",
+        path: str = "",
         *,
         local: bool = False,
     ) -> Iterable[str]:
-        return self._context.keys(self._adjust_key(ref), local=local)
+        return self.context.keys(self._absolute_path(path), local=local)
 
-    def flatten(self, *, local: bool = False) -> dict[Ref[Any], Any]:
-        """Return this subtree's visible leaves keyed by absolute Refs."""
-        return self._context.flatten(self._adjust_key(""), local=local)
+    def flatten(self, *, local: bool = False) -> dict[str, Any]:
+        """Return this subtree's visible leaves keyed by absolute paths."""
+        return self.context.flatten(self.path, local=local)
 
     def to_dict(
         self,
-        ref: str = "",
+        path: str = "",
         *,
         local: bool = False,
     ) -> dict[str, Any]:
-        return self._context.to_dict(self._adjust_key(ref), local=local)
+        return self.context.to_dict(self._absolute_path(path), local=local)

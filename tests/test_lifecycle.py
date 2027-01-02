@@ -7,15 +7,9 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from slyme.context import (
-    Context,
-    ContextStore,
-    Identity,
-    Schema,
-    Scope,
-    ScopeBinding,
-)
+from slyme.context import Context, Identity, Scope, ScopeBinding, leaf
 from slyme.context.lifecycle import Lifecycle, _Effect, _LifecycleState
+from slyme.context.store import _Store
 from slyme.execution import await_result
 from slyme.utils.exception import BaseExceptionGroup
 
@@ -56,8 +50,8 @@ def test_lifecycle_disposal_visits_each_descendant_once(monkeypatch) -> None:
 
 def test_context_children_snapshot_tracks_ownership_not_scope_ancestry() -> None:
     root = Context()
-    first = root.fork()
-    second = root.fork(scope=Scope())
+    first = root.derive()
+    second = root.derive()
     grandchild = first.fork(scope=second.scope)
     snapshot = root.children
     assert snapshot == (first, second)
@@ -148,7 +142,7 @@ async def test_parent_keeps_child_until_its_cancelled_waiter_cleanup_finishes(
     assert not root.children
     assert not root._lifecycle._effects
     application.dispose()
-    assert not root._schema._stores
+    assert not root._store._entries
 
 
 def test_lifecycle_finalizes_after_owned_cleanup_even_on_failure(monkeypatch) -> None:
@@ -248,14 +242,14 @@ async def test_finalize_failure_preserves_cleanup_error_context(
     assert events.count("finalize") == 1
     assert not ctx._lifecycle._effects
     root.dispose()
-    assert not ctx._schema._stores
+    assert not ctx._store._entries
     assert ctx._lifecycle._state is _LifecycleState.DISPOSED
 
 
 def test_child_and_parent_share_once_only_finalization(monkeypatch) -> None:
     effects, viewers = [], []
     finalize = _Effect.finalize
-    release_scope = ContextStore.release_scope
+    release_scope = _Store.release_scope
 
     def record_finalize(effect):
         effects.append(effect)
@@ -266,7 +260,7 @@ def test_child_and_parent_share_once_only_finalization(monkeypatch) -> None:
         release_scope(store, viewer, scope)
 
     monkeypatch.setattr(_Effect, "finalize", record_finalize)
-    monkeypatch.setattr(ContextStore, "release_scope", record_release)
+    monkeypatch.setattr(_Store, "release_scope", record_release)
     root = Context()
     child = root.fork()
     child_effect = root._children[child]
@@ -370,7 +364,7 @@ async def test_completed_setup_does_not_retain_its_callback(asynchronous) -> Non
 
 
 def test_scope_viewer_requires_one_release_per_acquisition() -> None:
-    store = ContextStore(Schema())
+    store = _Store()
     scope = Scope()
     viewer = object()
     for _ in range(2):
@@ -600,32 +594,29 @@ def test_lifecycle_releases_effect_resource_references() -> None:
     assert reference() is None
 
 
-def test_context_shares_store_and_schema_but_not_lifecycle() -> None:
-    schema = Schema({"group": {"value": Schema.leaf(), "unset": Schema.leaf()}})
+def test_context_shares_store_but_not_lifecycle() -> None:
+    declaration = {"group": {"value": leaf(), "unset": leaf()}}
     root = Context()
-    root.declare(schema)
+    root.declare(declaration)
     child = root.fork()
     other = Context()
-    other.declare(schema)
-    assert root._schema is child._schema
-    assert other._schema is not root._schema
-    schema = root._schema
+    other.declare(declaration)
     assert root._store is child._store
     assert other._store is not root._store
+    store = root._store
+
     assert root._lifecycle is not child._lifecycle
     assert child._lifecycle.ctx is child
     assert root._lifecycle.ctx is root
     assert child.parent is root
     assert root.children == (child,)
     with pytest.raises(FrozenInstanceError):
-        child._schema = Schema()
+        child._store = _Store()
     with pytest.raises(FrozenInstanceError):
         child._store = other._store
-    assert schema._stores == {root._store}
-    assert child.resolve("group.value") is schema.resolve("group.value")
-    assert child.resolve_entry("group.value") is schema.resolve_entry("group.value")
-    assert child.entries == schema.entries
-    assert [entry.ref.path for entry in child.entries] == [
+    assert child.entry_def("group.value") is store.entry_def("group.value")
+    assert child.entry_defs == store.entry_defs
+    assert list(child.entry_defs) == [
         "",
         "$",
         "$.tree",
@@ -635,37 +626,34 @@ def test_context_shares_store_and_schema_but_not_lifecycle() -> None:
         "$.eval.handlers",
         "$.inspection",
         "$.inspection.tree_rules",
-        "$.inspection.interpreters",
-        "$.inspection.type_names",
-        "$.inspection.raw_value_types",
         "group",
         "group.value",
         "group.unset",
     ]
-    assert child.to_dict() == {"$": child.get("$").to_dict()}
+    assert child.to_dict() == {"$": child.get("$").to_dict(), "group": {}}
     root.dispose()
     with pytest.raises(RuntimeError, match="disposed"):
-        child.resolve("group.value")
+        root.entry_def("group.value")
     with pytest.raises(RuntimeError, match="disposed"):
-        child.resolve_entry("group.value")
+        child.entry_def("group.value")
     with pytest.raises(RuntimeError, match="disposed"):
-        _ = child.entries
-    assert other.resolve("group.value").path == "group.value"
+        _ = child.entry_defs
+    assert other.entry_def("group.value").alive
     other.dispose()
-    assert not schema._stores
+    assert not store._entries
 
 
 def test_rebinding_leaves_child_disposal_to_its_owner() -> None:
     original_identity = Identity("original")
     replacement_identity = Identity("replacement")
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     initial_effects = tuple(root._lifecycle._effects)
-    root.set_many({"value": "root"})
+    root.set("value", "root")
     child = root.derive(
         bindings={"value": ScopeBinding((original_identity,), blocked=False)},
     )
-    child.bind({"value": replacement_identity})
+    child.bind("value", replacement_identity)
     assert child.binding("value").identity is replacement_identity
     assert child.get("value") == "root"
     assert root._store._scope_usages[child.scope].viewers == {child}
@@ -682,10 +670,10 @@ async def test_disposing_context_does_not_freeze_shared_data_or_block_revocation
     None
 ):
     root = Context()
-    root.declare(Schema({"group": {"value": Schema.leaf()}}))
+    root.declare({"group": {"value": leaf()}})
     owner = root.fork()
     viewer = root.fork()
-    owner.declare({"temporary": Schema.leaf(mode="register")})
+    owner.declare({"temporary": leaf(mode="register")})
     revoke = owner.register("temporary", 1)
     owner.set("group.value", "old")
     view = owner.get("group")
@@ -703,7 +691,7 @@ async def test_disposing_context_does_not_freeze_shared_data_or_block_revocation
     with pytest.raises(RuntimeError, match="disposed"):
         owner.set("group.value", "forbidden")
     with pytest.raises(RuntimeError, match="disposed"):
-        owner.declare({"forbidden": Schema.leaf()})
+        owner.declare({"forbidden": leaf()})
     viewer.set("group.value", "new")
     revoke()
     assert not viewer.exists("temporary")
@@ -711,61 +699,56 @@ async def test_disposing_context_does_not_freeze_shared_data_or_block_revocation
     finish.set()
     await task
     with pytest.raises(KeyError):
-        viewer.resolve("temporary")
+        viewer.entry_def("temporary")
     with pytest.raises(RuntimeError, match="disposed"):
         view.get("value")
     assert viewer.get("group.value") == "new"
     root.dispose()
 
 
-def test_schema_withdrawal_clears_store_binding_data() -> None:
-    schema = Schema()
-    withdraw = schema.declare({"value": Schema.leaf()})
-    store = ContextStore(schema)
+def test_declaration_withdrawal_clears_store_binding_data() -> None:
+    store = _Store()
+    withdraw = store.declare({"value": leaf()})
     scope = Scope()
     viewer = object()
     store.acquire_scope(viewer, scope)
-    store.set(scope, schema.resolve_entry("value"), 1)
-    assert store.get(scope, schema.resolve_entry("value")) == 1
+    store.set(scope, "value", 1)
+    assert store.get(scope, "value") == 1
     withdraw()
-    assert not store._data
+    assert set(store._entries) == {""}
     store.release_scope(viewer, scope)
     store.dispose()
-    assert not schema._stores
+    assert not store._entries
 
 
-def test_disposed_store_detaches_without_changing_other_schema_consumers() -> None:
-    schema = Schema()
-    withdraw = schema.declare({"value": Schema.leaf()})
-    left, right = ContextStore(schema), ContextStore(schema)
+def test_disposing_one_root_does_not_change_another_root() -> None:
     scope = Scope()
-    left_viewer, right_viewer = object(), object()
-    left.acquire_scope(left_viewer, scope)
-    right.acquire_scope(right_viewer, scope)
-    left.set(scope, schema.resolve_entry("value"), "left")
-    right.set(scope, schema.resolve_entry("value"), "right")
-    left.release_scope(left_viewer, scope)
+    left, right = Context(scope=scope), Context(scope=scope)
+    declaration = {"value": leaf()}
+    left.declare(declaration)
+    withdraw = right.declare(declaration)
+    left.set("value", "left")
+    right.set("value", "right")
+    left_def, right_def = left.entry_def("value"), right.entry_def("value")
     left.dispose()
     left.dispose()
-    assert schema._stores == {right}
-    assert right.get(scope, schema.resolve_entry("value")) == "right"
+    assert not left_def.alive and right_def.alive
+    assert right.get("value") == "right"
     withdraw()
-    assert not right._data
-    right.release_scope(right_viewer, scope)
+    assert not right_def.alive
+    assert right.entry_def("").alive
     right.dispose()
-    assert not schema._stores
 
 
 async def test_context_disposal_releases_store_after_failed_async_cleanup() -> None:
-    schema = Schema()
+
     root = Context()
-    root.declare(schema)
-    schema = root._schema
+
     store = root._store
     events = []
 
     async def cleanup():
-        assert store in schema._stores
+        assert root.entry_def("").alive
         events.append("cleanup")
         raise ValueError("failure")
 
@@ -773,5 +756,5 @@ async def test_context_disposal_releases_store_after_failed_async_cleanup() -> N
     with pytest.raises(BaseExceptionGroup):
         await await_result(root.dispose())
     assert events == ["cleanup"]
-    assert not schema._stores
+    assert not store._entries
     assert all(not usage.viewers for usage in store._scope_usages.values())

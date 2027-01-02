@@ -1,143 +1,84 @@
 # Context
 
-`Context` 同时提供声明式可变数据视图与生命周期归属。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。应用根保存以有效 Schema leaf entry 为 key 的平铺 binding，其中的值按绑定到 Scope 的叶子局部 identity 建立索引。读取默认沿绑定 Scope 的 显式 Identity 列表及父链顺序查找，写入则修改绑定到该 Scope 的 identity。
+`Context` 同时提供声明式可变数据视图与生命周期归属。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。存储区按字段保存运行时数据，默认按 Scope 选择存储位置；共享字段在同一个存储区中只有一个槽位。读取默认沿绑定 Scope 的 显式 Identity 列表及父链顺序查找，写入则修改绑定到该 Scope 的 identity。
 
-Context 私有持有三个协作对象：`Schema` 定义路径和 metadata，`ContextStore` 保存分层值及其 viewer，`Lifecycle` 管理 effect 和释放状态。父子树只由 Context 维护，通过 `parent` 和只读的 `children` tuple 快照暴露。同一应用中的 Context 共享 Schema 和 Store，但各自独占一个 Lifecycle。Context 通过 `declare()`、`resolve()`、`resolve_entry()` 和 `entries` 暴露声明操作，调用方不必访问私有对象。`entries` 包含声明的 container 和未赋值 leaf，而 `keys()` 和 `flatten()` 描述可见值。
+Context 管理父子关系，通过自身 Lifecycle 管理 effect 与释放状态。存储区管理整个根域的声明、存储和 Scope 持有记录。
 
-Context 通过 Schema 解析路径、检查 leaf/container 角色，再将 `RefEntry` 交给 Store。Store 处理分层值和写入模式；Context 根据 Store 返回的可见条目组织 view、keys 和字典。ContextView 只调整相对路径，不重复解析。Binding 和 Store 使用 `get/set/delete` 操作值；取不到可见值时，内部 getter 返回缺值哨兵。存在性检查和条目遍历无需通过异常处理缺值。Context 负责返回用户默认值或抛出 `ContextPathError`；默认值不会隐藏路径未声明的错误。
+普通 Context 操作在委托前检查自身 Lifecycle。释放期间可以读取，直到该 Context 完成释放，但禁止写入、声明、新增 effect 和创建子级。内部撤销和 Scope 释放检查精确的持有记录，在清理期间仍可执行。共享的存储区不采用某个调用者的生命周期状态，其他活跃 Context 可以继续使用该存储区。
 
-Context 协调组件归属，ContextView 通过 Context 完成访问。Store 独占维护 viewer 和反向索引，每个私有 binding 则独占维护自己的 identity、值与注册 token，不持有 Store 的状态。字段撤销先移除 Store 索引，再清空 binding 数据，因此值的析构函数可以重新声明同一路径，而旧清理不会删除新数据。Schema 自己登记和解绑 Store，仅向其通知字段撤销；Lifecycle 持有所属 Context，并在 effect 清理后调用其数据释放方法。Scope 只保存可见性信息，不管理可变数据或清理归属。
+每个分层字段按 Scope 保存不可变的 `ScopeBinding`，其中指定 `Identity` 和局部继承阻断；Identity 自身定义共享阻断。可变数据记录保存当前值、注册 token 和仍持有数据的 Scope。分层叶子条目负责这些记录的全部操作，写入不会暴露记录对象。Context 独立管理存储，Compose 则管理应用定义 Layer 中的可撤销登记。
 
-普通 Context 操作在委托前检查自身 Lifecycle。释放期间可以读取，直到该 Context 完成释放，但禁止写入、声明、新增 effect 和创建子级。内部撤销和 Scope 释放检查精确的持有记录，在清理期间仍可执行。共享的 Schema 和 Store 不采用某个调用者的生命周期状态，其他活跃 Context 可以继续使用它们。
+存储区按路径将操作分发给条目。叶子条目检查写入模式，禁止注册覆盖本地已有值。每次注册都会创建唯一的 token，记录写入方的 Scope。撤销只移除本次注册，不会删除替代值。无论是提前调用 disposer 还是释放 Context，都由 Lifecycle 保证清理只执行一次。
 
-每个 Context binding 按 Scope 保存不可变的 `ScopeBinding`，其中指定 `Identity` 和局部继承阻断；Identity 自身定义共享阻断。可变数据记录保存当前值、注册 token 和仍持有数据的 Scope。Binding 负责这些记录的全部操作，写入不会暴露记录对象。Context 独立管理存储，Compose 则管理应用定义 Layer 中的可撤销登记。
+分层字段的读取会遍历 Scope 父链，跳过未绑定的 Scope，并选择首个值或继承 barrier。读取不会创建绑定或缓存结果，因此下一次读取会看到后续的写入和移除。
 
-Store 执行 Schema 写入模式，以及注册不能覆盖本地已有值的规则。Binding 提供带 token 的写入和删除：记录保存的 token 为 `None` 时不限制调用方；非 `None` 时必须传入同一个 token，调用方传 `None` 也不能绕过检查。Store 注册会创建唯一 token，并通过 `once()` 包装调用 Binding 的 `matches()` 和 `delete()` 的 disposer。`matches()` 要求本地值存在且 token 精确匹配，因此旧 disposer 不会删除替代值，即使替代值没有 token 保护。
+一棵 Context 树及其可变的存储区和 Compose 对象只归属于一个线程。同步 workflow 在该线程使用它们；异步 workflow 则在一个事件循环中使用它们。这是使用约束，而不是运行时线程身份检查。worker 线程和进程应只接收普通值，并把结果返回 owner 线程后再修改 Context。
 
-读取会遍历完整的 Scope 父链，跳过未绑定的 Scope，并选择首个值或继承 barrier。读取不会创建绑定或缓存结果，因此下一次读取会看到后续的写入和移除。
+## 声明与路径 {#paths}
 
-一棵 Context 树及其可变的 Schema 和 Compose 对象只归属于一个线程。同步 workflow 在该线程使用它们；异步 workflow 则在一个事件循环中使用它们。这是使用约束，而不是运行时线程身份检查。worker 线程和进程应只接收普通值，并把结果返回 owner 线程后再修改 Context。
+每个根 Context 管理自己的存储区。从 `slyme.context` 导入 `leaf` 和 `container` 构造声明，再通过 Context 声明和查询路径。任意子 Context 调用 `ctx.declare(dict)`，同一棵树上的所有 Context 都能立即看到这些声明。声明的生命周期属于调用方；调用返回的 disposer 或释放该 Context 时，只撤销自己的贡献。
 
-## Ref 与 Schema {#ref}
-
-Schema 维护完整路径索引和结构化树，两者引用同一批条目。Context 叶子的读写使用路径索引，容器遍历使用结构化树。私有的逐路径 set/delete 方法统一更新两个索引。结构上的祖先 dict 可以暂时没有声明；添加或删除 container entry 不会删除其子项，删除操作会清理空 dict。因此，这些操作不要求父先子后或子先父后；完整声明仍须持有每个祖先。重新声明已删除的路径会创建新定义，不会恢复旧值。
-
-`Ref` 是标识 Context 依赖的不可变路径值。Schema 记录应用可用的路径，
-`resolve()` 返回这些路径的规范 Ref：
+**key** 是不含点的单层非空字符串，**path** 是由 key 用点连接而成的路径，如 `"user.name"`。空路径 `""` 表示根，其他路径不允许出现空段。路径只是普通字符串；`ctx.get(path)` 返回 `Any`，调用方可以标注接收值的类型。存储区校验结构角色、写入模式、存储策略和 metadata 的兼容性，不校验所存值的运行时类型。
 
 ```python
-from slyme.context import Ref, Schema, ref
+from slyme.context import Context, container, leaf
 
-schema = Schema({"user": {"name": Schema.leaf()}})
-name = schema.resolve("user.name")
-assert name.path == "user.name"
-assert ref("user.name") == name
-```
-
-直接构造 `Ref` 不会修改 Schema。Context 操作会在应用的 Schema 中解析它的路径；
-路径角色和写入模式仍由该 Schema 决定。Ref 自身只包含路径和
-缓存的路径分段。
-
-`Ref[T]` 通过 `resolve()`、`resolve_entry()` 和 `Context.get()` 保留 `T`，并在静态检查中约束 `set()`、`register()` 的传入值类型。`get()` 的 default 类型会加入返回值类型。字符串路径仍是动态类型；container 的 Ref 应描述 `ContextView`，而不是 dict。这些注解提供静态类型检查，不建立运行时类型约束。
-
-`Ref("")` 表示根 container，其 `parts == ()`；`schema.resolve("")` 返回对应的规范 Ref。根由 Schema 自身永久声明。其他路径内部仍不允许空分段，例如 `".user"`、`"user."` 和 `"user..name"`。
-
-应用应使用 `Schema` 描述可用路径：
-
-```python
-from slyme.context import Schema
-
-R = Schema(
+ctx = Context()
+remove = ctx.declare(
     {
         "user": {
-            "name": Schema.leaf(),
-            "age": Schema.leaf(),
-        },
-        "status": Schema.leaf(),
+            "": container(),
+            "name": leaf(),
+            "age": leaf(),
+        }
     }
 )
-
-name = R.resolve("user.name")
+path = "user.name"
+entry = ctx.entry_def(path, role="leaf")
+assert entry.alive and not ctx.exists(path)
+ctx.set(path, "Ada")
+name: str = ctx.get(path)
+assert ctx.keys("user") == ("name",)
+assert ctx.flatten("user") == {"user.name": "Ada"}
+assert ctx.to_dict("user") == {"name": "Ada"}
+remove()
+assert not entry.alive
+ctx.dispose()
 ```
 
-`Schema()` 初始只声明根 container，也可以接收初始声明 dict 或另一个 Schema。Slyme 不导出全局
-`R` 对象。组合代码可以把当前应用的 Schema 简写为局部变量 `R`。`ctx.resolve()` 和 `ctx.resolve_entry()` 查询应用完整的实时声明，包括其他插件声明的路径。
+嵌套 dict 声明一个容器。可用空键指定当前容器的 `container(...)`，根容器也一样。其他键的值只能是嵌套 dict 或 `leaf(...)`。声明 dict 只是输入，可以提前准备，存储区不修改它，也不追踪其身份。不同的根 Context 可以复用声明字典，但不共享存储区。
 
-Schema 是按身份比较、支持弱引用的冻结 dataclass。它的属性绑定不能重新赋值或删除，但 `declare()` 和声明的 disposer 仍可修改其内容。初始声明仅作为初始化输入。声明 dict 经校验后转为平铺的路径／配置记录，不改变原始输入；导入另一个 Schema 时按 `entries` 登记顺序复制定义，不共享声明所有者。每个 Schema 拥有独立的声明索引和已登记的应用 Store 集合。
+首次声明时创建条目。每个条目都持有自己的定义（声明、配置和元数据）。容器按键保存子条目，叶子持有分层或共享存储。根容器就是空路径对应的条目。沿子键访问到的条目与按完整路径查到的是同一个对象。按完整路径读取叶子时，不需要拆分路径、遍历结构树或创建绑定。`keys(path)` 按声明顺序返回**直接子键**，包括所有子容器和有可见值的叶子。`to_dict(path)` 保留容器层次，`flatten(path)` 以绝对路径字符串为键。字典类型的叶子值仍是一个整体。
 
-Schema 强引用每个应用 Store，Store 的 viewer 登记持有活跃 Context。子 Context 共享 root 的 Store。根释放 viewer 后会注销 Store，清理失败也会注销；根构造失败同样会注销。只要 Schema 仍可达，丢弃 Context 的最后一个外部引用不会释放应用；应显式调用 `dispose()`，并等待可能的异步清理。撤销字段会清除所有已登记 Store 中的对应 binding，但不 dispose 这些 Context。不同 Store 之间的字段清理顺序不作保证。
+传给 `ctx.declare()` 的嵌套字典可以用 `DeclarationTree` 标注。每次调用 `leaf()` 或 `container()` 返回的是单个 `Declaration`。
 
-Schema 校验路径角色、写入模式与 metadata 兼容性，不声明或校验所存值的运行时类型。使用 `Ref[T]` 约束读写的静态类型；独立创建的 Ref 的类型参数不会在运行时互相检查。
-
-该路径是稳定的语义名称，不依赖物理 Node 图的位置。
-
-`Schema.leaf()` 创建带有辅助 metadata 和写入 `mode` 的无路径 leaf 配置；默认
-`"assign"` 允许 `set()` 和 `delete()`，`"register"` 只允许 `register()` 及其 disposer。
-构造过程会将每项配置绑定到完整路径。声明树内不接受其他值。Schema 声明可以通过
-`declare()` 可撤销地扩展。
-
-```python
-from slyme.context import Schema
-
-R = Schema(
-    {
-        "input": {
-            "": Schema.container(),
-            "name": Schema.leaf(),
-            "age": Schema.leaf(),
-        },
-        "output": {
-            "message": Schema.leaf(),
-        },
-    }
-)
-
-assert R.resolve("input").path == "input"
-assert R.resolve("input.name").path == "input.name"
-R.resolve("input.naem")  # 抛出 KeyError
-```
-
-每个具名 `Schema.leaf()` entry 声明 leaf；dict entry 一定声明 container，空 dict 也
-属于 container。可选的空 key `Schema.container()` 会提供该 container 的配置；省略时
-Schema 使用默认 container 配置。Schema 只通过 `resolve()` 暴露已声明路径，因此应用路径
-不会与未来新增的 Schema 方法冲突。
-
-根 dict 遵循同样规则：`Schema({"": Schema.container()})` 显式提供根的 container 配置。声明 dict 必须构成有限的树；不支持环，循环结构由 Python 递归执行报错。声明结构归一化后，逐路径校验、登记，保留已有 entry。失败时逆序撤销本次成功登记的声明，删除新增路径，恢复原有所有者及有效配置。登记过程不对同步回调提供隔离；metadata 比较必须只依赖输入，不观察或修改 Schema。回滚不补偿外部副作用。
-
-`declare()` 会扩展同一个 Schema 对象，失败时回滚，并返回撤销这次声明的幂等 disposer。
-多个兼容声明拥有相互独立的生命周期。如果已有 Ref 的行为配置或 metadata 不兼容，或者 leaf/container
-结构冲突，则撤销本次已完成的登记后抛出异常。某个非根路径的最后一个声明撤销后，该路径及其
-运行时 binding 一并消失；之后可以用不同定义重新声明它，旧值不会恢复。
-
-```python
-remove_score = R.declare({"output": {"score": Schema.leaf()}})
-remove_score()
-```
-
-路径分段名必须是非空且不含点号的字符串，dict 的空 key 专用于该容器自身的配置。`declare`、Python 关键字和以下划线
-开头的名称都是合法路径，因为 Schema 不再把路径投影成属性。数量不受限的动态
-名称应保存在 `Compose` 等 value 内部，而不应成为 Context 路径。
+请用静态类型检查器验证路径、声明键和值的类型。存储区先检查键名是否含点、叶子和容器的声明位置是否正确，再依次登记。兼容声明共享条目及数据，冲突时只回滚本次贡献。按登记的逆序撤销，最后一个声明者退出时才清理条目、值与保存的绑定。根容器保留到根 Context 释放为止。相同路径重新声明后得到新条目，旧定义不会重新生效。
 
 ### Metadata
 
-`Schema.resolve_entry(path)` 返回当前的 `RefEntry`；`Schema.entries` 返回全部已登记 entry 的 tuple，只快照成员。每个 entry 提供 `ref`、当前 `config`、缓存的只读 `metadata` 快照 和 `alive`。`RefLeafConfig` 与 `RefContainerConfig` 只描述角色和写入模式，通过 `equals` 判断兼容；`RefConfig` 是两者的联合类型，不再是基类。`Schema.leaf()` 和 `Schema.container()` 返回分别携带 config 与 metadata 的 `RefDeclaration`。这些类型均由 `slyme.context` 导出。
+`ctx.entry_def(path)` 直接返回条目持有的只读定义 `EntryDef`。`ctx.entry_defs` 按声明顺序返回只读映射 `Mapping[str, EntryDef]`，包含根、容器和未赋值的叶子。快照固定的是路径与定义的配对，定义本身仍会随声明变化。它提供 `config`、`metadata` 和 `alive`，不保存路径或运行时值。
+
+持有 `EntryDef` 不会延长 Context、存储区或运行时值的寿命。`alive` 反映的是是否仍有声明，而不是 Context 是否已被垃圾回收。如果未调用 `dispose()` 就让 Context 被回收，外部持有的定义仍然可读。显式释放根 Context 会使所有剩余定义失效。
 
 ```python
-entry = schema.resolve_entry("user.name")
+ctx = Context()
+ctx.declare({"user": {"name": leaf()}})
+entry = ctx.entry_def("user.name")
 metadata = entry.metadata
-for entry in schema.entries:
-    print(entry.ref.path, entry.metadata)
+for path, entry in ctx.entry_defs.items():
+    print(path, entry.metadata)
+ctx.dispose()
 ```
 
 `entry.config` 直接返回最早仍有效声明的原配置，不做合并。`entry.metadata` 按需生成并缓存当前代表对象的只读快照；仅所有权变化时复用缓存，可见 key 或代表对象身份变化时才使缓存失效。此前取得的快照保持不变。最后一个声明撤销后，旧 entry 的 `alive` 为 false，读取 config 或 metadata 抛出 `LookupError`；此前取得的 metadata 快照仍可读取且保持原样。查询不存在的路径抛出 `KeyError`，重新声明会创建新 entry。
 
-`Schema.leaf(metadata=...)` 和 `Schema.container(metadata=...)` 都接受字符串 key 到 `Metadata` 实例的 mapping。建议使用 `cli.option`、`docs.description` 等带应用命名空间的 key。Metadata 不改变路径的 leaf/container 角色、写入模式。
+`leaf(metadata=...)` 和 `container(metadata=...)` 都接受字符串 key 到 `Metadata` 实例的 mapping。建议使用 `cli.option`、`docs.description` 等带应用命名空间的 key。Metadata 不改变路径的 leaf/container 角色、写入模式。
 
-`Metadata` 是 frozen dataclass，提供显式的 `equals(other) -> bool`。默认按对象身份判断；Schema 对同一对象直接接受，不调用比较。对同 key 的不同对象，只调用当前代表的 `equals(incoming)` 一次，不使用 Python `__eq__` 或 dataclass 自动生成的相等关系。可以覆盖 `equals` 接受内容等价的对象：
+`Metadata` 是 frozen dataclass，提供显式的 `equals(other) -> bool`。默认按对象身份判断；存储区对同一对象直接接受，不调用比较。对同 key 的不同对象，只调用当前代表的 `equals(incoming)` 一次，不使用 Python `__eq__` 或 dataclass 自动生成的相等关系。可以覆盖 `equals` 接受内容等价的对象：
 
 ```python
 from dataclasses import dataclass
-from slyme.context import Metadata, Schema
+from slyme.context import Context, Metadata, leaf
 
 
 @dataclass(frozen=True)
@@ -150,173 +91,186 @@ class Description(Metadata):
 
 first = Description("Prompt text")
 second = Description("Prompt text")
-schema = Schema()
-remove_first = schema.declare(
-    {"prompt": Schema.leaf(metadata={"docs.description": first})}
-)
-remove_second = schema.declare(
-    {"prompt": Schema.leaf(metadata={"docs.description": second})}
-)
-entry = schema.resolve_entry("prompt")
+ctx = Context()
+remove_first = ctx.declare({"prompt": leaf(metadata={"docs.description": first})})
+remove_second = ctx.declare({"prompt": leaf(metadata={"docs.description": second})})
+entry = ctx.entry_def("prompt")
 snapshot = entry.metadata
 assert snapshot["docs.description"] is first
 remove_first()
 assert entry.metadata["docs.description"] is second
 assert snapshot["docs.description"] is first
 remove_second()
+ctx.dispose()
 ```
 
-比较必须同步、纯粹、稳定，并满足自反性、对称性和传递性。等价对象对消费者必须可互换。比较只依赖不可变的输入数据，不读取或修改 Schema 及外部状态。框架信任这些约束，不做反向比较或全量两两比较。返回 false 表示声明冲突；抛出异常也会使登记失败。每个 entry 在一次遍历中逐项检查并登记 metadata；失败时撤销已登记的部分贡献，缓存可能失效，但此前取得的快照保持不变。后续路径失败时撤销本次声明已经登记的路径。
+比较必须同步、纯粹、稳定，并满足自反性、对称性和传递性。等价对象对消费者必须可互换。比较只依赖不可变的输入数据，不读取或修改存储区及外部状态。框架信任这些约束，不做反向比较或全量两两比较。返回 false 表示声明冲突；抛出异常也会使登记失败。每个 entry 在一次遍历中逐项检查并登记 metadata；失败时撤销已登记的部分贡献，缓存可能失效，但此前取得的快照保持不变。后续路径失败时撤销本次声明已经登记的路径。
 
-不同 metadata key 共存。每个 key 保存有效声明提供的原始对象，并选择最早仍有效的声明作为代表。撤销代表时直接选取下一份原始对象，不比较、不 clone；同一对象重复登记也拥有独立的声明所有权。撤销、回滚和读取 config 均不调用 `equals`。登记和撤销只更新本次声明涉及的所有权记录，并按需使 metadata 缓存失效。对单个 entry，包含 k 个 key 的声明维护开销为 O(k)，另计新增时自定义 `equals` 的成本；失效后首次读取需要 O(m) 构建包含 m 个可见 key 的快照，缓存读取为 O(1)。整次 Schema 操作还涉及路径遍历和最终撤销的数据清理。导入 Schema 会复制当前 metadata mapping 并独立持有，不随源 Schema 后续变化。不同等价对象的代表身份可能随撤销改变；可用 `RefEntry` 与 metadata key 标识当前的标记位置。
+不同 metadata key 共存。每个 key 保存有效声明提供的原始对象，并选择最早仍有效的声明作为代表。撤销代表时直接选取下一份原始对象，不比较、不 clone；同一对象重复登记也拥有独立的声明所有权。撤销、回滚和读取 config 均不调用 `equals`。登记和撤销只更新本次声明涉及的所有权记录，并按需使 metadata 缓存失效。对单个 entry，包含 k 个 key 的声明维护开销为 O(k)，另计新增时自定义 `equals` 的成本；失效后首次读取需要 O(m) 构建包含 m 个可见 key 的快照，缓存读取为 O(1)。整次 存储操作还涉及路径遍历和最终撤销的数据清理。不同等价对象的代表身份可能随撤销改变；可用 `EntryDef` 与 metadata key 标识当前的标记位置。
 
-`RefDeclaration` 复制输入的 metadata mapping 并只读保存，item 保留原引用；entry 暴露的是单独缓存的只读快照。Frozen dataclass 防止属性重新赋值，但不会冻结内部 list 或 dict；实现者应保证 payload 不可变。Python 和 JS 使用相同的字符串 key、声明所有权、身份快捷判断和显式 `equals` 协议。leaf/container 配置采用固定的 `equals` 规则，不提供自定义 merge 入口；业务标记通过 Metadata 扩展。
+`Declaration` 复制输入的 metadata mapping 并只读保存，item 保留原引用；entry 暴露的是单独缓存的只读快照。Frozen dataclass 防止属性重新赋值，但不会冻结内部 list 或 dict；实现者应保证 payload 不可变。Python 和 JS 使用相同的字符串 key、声明所有权、身份快捷判断和显式 `equals` 协议。leaf/container 配置采用固定的 `equals` 规则，不提供自定义 merge 入口；业务标记通过 Metadata 扩展。
 
 ## 读写
 
 ```python
-from slyme.context import Context, Schema, Scope
+from slyme.context import Context, DeclarationTree, Scope, leaf
 
-R = Schema(
-    {
-        "user": {"name": Schema.leaf(), "age": Schema.leaf()},
-        "status": Schema.leaf(),
-        "settings": Schema.leaf(),
-    }
-)
+R: DeclarationTree = {
+    "user": {"name": leaf(), "age": leaf()},
+    "status": leaf(),
+    "settings": leaf(),
+}
 
 ctx = Context()
 ctx.declare(R)
-ctx.set_many({R.resolve("user.name"): "Ada"})
-ctx.set_many({R.resolve("user.age"): 36, R.resolve("status"): "active"})
+ctx.set("user.name", "Ada")
+ctx.set("user.age", 36)
+ctx.set("status", "active")
 
-assert ctx.get(R.resolve("user.name")) == "Ada"
-assert ctx.exists(R.resolve("user.age"))
 assert ctx.get("user.name") == "Ada"
+assert ctx.exists("user.age")
 assert {name: ctx.get(f"user.{name}") for name in ("name", "age")} == {
     "name": "Ada",
     "age": 36,
 }
 ```
 
-`Context(*, parent=None, scope=None, bindings=None, dispose_mode="sequential")` 建立归属和可见性。根创建自己的 Schema 和 Store，并在 `$` 下安装独立的框架配置；子级共享 parent 的 Schema 和 Store，不重复安装默认配置。`root` 是固定字段：根指向自身，子级指向同一个应用根。Context 的属性绑定不可重赋值，但声明的数据仍可修改。创建后通过 `declare()` 声明路径，再用 `set_many()` 或 `set()` 赋值。所有数据访问都要求路径已声明，包括带 default 的读取和 `exists()` 检查。`set_many()` 只接受 `assign` 字段。
+`Context(*, parent=None, scope=None, bindings=None, dispose_mode="sequential")` 建立归属和可见性。根创建自己的存储区，并在 `$` 下安装独立的框架配置；子级共享 parent 的存储区，不重复安装默认配置。`root` 是固定字段：根指向自身，子级指向同一个应用根。Context 的属性绑定不可重赋值，但声明的数据仍可修改。创建后通过 `declare()` 声明路径，再用 `set()` 赋值。所有数据访问都要求路径已声明，包括带 default 的读取和 `exists()` 检查。`set()` 只接受 `assign` 字段。
 
-应用既可以预先构建 Schema，再通过 `ctx.declare(schema)` 导入，也可以直接声明 dict。导入会把当前定义复制到应用自己的 Schema，声明所有权独立；源 Schema 后续的新增或撤销不会自动传播。即使导入同一个源，不同根的 Schema 仍相互独立。同一应用的 Context 所声明的变动，已有 fork 会立即看到：
+可以提前准备声明 dict。不同根使用相同输入也不共享运行时条目。同一根下已存在的子 Context 立即看到新的声明：
 
 ```python
-schema = Schema({"core": {"ready": Schema.leaf()}})
+declaration: DeclarationTree = {"core": {"ready": leaf()}}
 ctx = Context()
-remove_core = ctx.declare(schema)
+remove_core = ctx.declare(declaration)
 
-plugin_schema = Schema({"plugin": {"enabled": Schema.leaf()}})
-remove_plugin = ctx.declare(plugin_schema)
 child = ctx.fork()
+plugin_declaration: DeclarationTree = {"plugin": {"enabled": leaf()}}
+remove_plugin = ctx.declare(plugin_declaration)
 assert child.parent is ctx
 assert child.scope is ctx.scope
 
-child.set(plugin_schema.resolve("plugin.enabled"), True)
-assert child.resolve("plugin.enabled").path == "plugin.enabled"
+child.set("plugin.enabled", True)
+assert child.entry_def("plugin.enabled") is ctx.entry_def("plugin.enabled")
 ```
 
 声明 fragment 并不是插件私有的查找空间。插件需要使用其他位置声明的路径时，通过 Context 解析即可：
 
 ```python
-ready = ctx.resolve("core.ready")
-metadata = ctx.resolve_entry("core.ready").metadata
+ready = ctx.entry_def("core.ready")
+metadata = ctx.entry_def("core.ready").metadata
 
 remove_plugin()
 remove_core()
 ```
 
-fragment 仍用于声明和导出该插件拥有的路径；`ctx.entries` 列出整个应用的声明并集。
-`Schema.declare()` 返回由调用方管理的 disposer。`ctx.declare()` 在应用的 Schema 中登记定义，并把清理作为 `ctx` 拥有的 effect，返回精确的提前 disposer。后续的 `declare()` 或 `set_many()` 失败不会销毁已经创建的 Context；调用方决定重试还是 dispose。
+`ctx.declare()` 的 disposer 由调用方 Context 持有，也可提前调用。清理失败不阻止后续清理，多个错误汇总为异常组。再次调用只重现结果，不重复清理。声明或赋值失败后，Context 仍可使用。
 
-`Schema(...)`、`Schema.declare(...)` 和 `Context.declare(...)` 的 `declaration` 参数表示一次登记的声明树，其中可以包含多个路径。每个声明的 leaf 及其祖先 container 都记录声明者 ID 和各 metadata key 的原始贡献。先检查路径角色与写入模式，再检查 metadata 等价性。仅所有权变化不会使 metadata 缓存失效；可见 metadata 变化后，下次读取直接生成当前代表的快照，不重新比较。框架内部撤销、回滚及 Context dispose 不读取 config 或调用 `equals`。每次 declare 返回一个 disposer，按登记的逆序释放，仅在最后一个声明者退出后删除定义。某项 cleanup 失败不会阻止其余条目的清理，全部失败以异常组抛出；后续调用重现同一个异常组，不重复清理。尚未调用的 disposer 会持有 Schema 及其条目；首次调用无论成功或失败都会释放这些引用，但失败的 traceback 仍可能保留清理现场。
+`set` 只接受声明为 leaf 的路径；`keys`、`to_dict` 和 `flatten` 只接受声明为 container 的路径；`get`、`exists` 和 `delete` 接受任一角色。删除 container 会移除其后代的本地赋值和共享赋值，不会删除 路径声明或继承值。
 
-`set` 和 `set_many` 只接受声明为 leaf 的路径；`keys` 和 `to_dict(ref)` 只接受声明为 container 的路径；`get`、`exists`、`delete` 和 `delete_many` 接受任一角色。删除 container 会移除其后代的本地值，不会删除 Schema 声明或继承值。
+### 同一根 Context 下的共享字段
+
+默认使用 `scoped=True`。设为 `scoped=False` 后，每个存储区为同一有效 leaf 只保留一个槽位，
+不区分 Scope。两种写入模式均可使用这一选项。不同存储区即使复用同一个
+声明 dict 或 Scope，也不共享值。
+
+```python
+from slyme.context import Context, leaf
+
+root = Context()
+root.declare(
+    {
+        "status": leaf(scoped=False),
+        "service": leaf(mode="register", scoped=False),
+    }
+)
+owner, reader = root.derive(), root.derive()
+owner.set("status", "ready")
+owner.register("service", str)
+assert reader.get("service", local=True) is str
+assert reader.binding("status") is owner.binding("status")
+owner.dispose()
+assert not reader.exists("service")
+assert reader.get("status") == "ready"
+root.dispose()
+```
+
+声明共享叶子时就会创建固定的 `ScopeBinding`。所有 Scope 通过 `binding()` 看到的都是同一个对象，
+首次写入前和删除值后也一样。绑定或解绑共享路径都会抛出 `ContextPathError`。
+构造时若 `bindings` 包含共享路径，检查会在修改任何绑定之前失败。
+
+`local=True` 的读取、视图和枚举都包含共享值。同一存储区内任意活跃 Context 都能覆盖或删除
+共享赋值，包括通过删除 container 清除它。已有的共享注册不能被子级遮蔽。
+最后一个声明撤销或根 Context 释放时会清空槽位。
 
 ### 框架配置
 
-`context/default.py` 在根 Context 安装用于 Tree 遍历、求值和自省的 register 模式 Compose。通过 `slyme.context` 导出的 `DATA_TREE_REF`、`EVALUATORS_REF` 访问遍历与求值配置；四个 `INSPECTION_*_REF` 路径见[自省](../slyme-in-depth/inspection.md)。这些值及其默认贡献由根生命周期管理，不存在可变的进程级 registry。
+`context/default.py` 在根 Context 安装用于 Tree 遍历、求值和自省的 register 模式 Compose。直接用 `ctx.get("$.tree.data.rules")` 和 `ctx.get("$.eval.handlers")` 访问遍历与求值配置；`$.inspection.tree_rules` 见[自省](../slyme-in-depth/inspection.md)。这些值及其默认贡献由根生命周期管理，不存在可变的进程级 registry。
 
-这些路径服从普通 Context/Scope 规则。子 Scope 可继承，完全无关的 Scope 必须显式获得配置，不会隐式回退到 root。可以通过 Compose 贡献规则，也可以调用 `ctx.derive(bindings={ref: ScopeBinding(blocked=True)})`，再在返回的子 Context 中注册独立的 Compose。详见 [Tree 规则](../slyme-in-depth/tree-in-slyme.md)。
+这三个内置路径使用 `leaf(mode="register", scoped=False)`。隔离贡献时应保留
+Compose 实例。用 `child = ctx.derive()` 创建子级，再调用
+`ctx.get(path).bind(child.scope, ScopeBinding(blocked=True))`，不要绑定路径本身。详见 [Tree 规则](../slyme-in-depth/tree-in-slyme.md)。
 
 ### 根 container
 
-Context 可读期间，即使没有可见值，`ctx.get("")` 也返回实时的根 `ContextView`，`ctx.exists("")` 为真。`ctx.keys("")` 和 `ctx.to_dict("")` 分别等价于不传参数的调用。新建根的 `keys()`、`to_dict()` 和 `flatten()` 包含 `$`，不会隐藏框架字段；没有可见 leaf 的非根 container 仍视为不存在。
+Context 可读期间，即使没有可见值，`ctx.get("")` 也返回实时的根 `ContextView`，`ctx.exists("")` 为真。`ctx.keys("")` 和 `ctx.to_dict("")` 分别等价于不传参数的调用。新建根的 `keys()`、`to_dict()` 和 `flatten()` 包含 `$`，不会隐藏框架字段。所有已声明的容器都和根容器一样，始终存在。
 
 ```python
-from slyme.context import Context, Ref, Schema, ref
+from slyme.context import Context, leaf
 
 root_ctx = Context()
-root_ctx.declare(Schema({"value": Schema.leaf()}))
-root_ctx.set_many({"value": 1})
+root_ctx.declare({"value": leaf()})
+root_ctx.set("value", 1)
 child_ctx = root_ctx.fork(scope=root_ctx.scope.fork())
-root_view = child_ctx.get(ref(""))
+root_view = child_ctx.get("")
 child_ctx.set("value", 2)
 assert root_view.get("value") == 2
 
 child_ctx.delete("value")
-assert root_view.to_dict(local=True) == {}
+assert root_view.to_dict(local=True) == {"$": root_ctx.get("$").to_dict()}
 assert root_view.get("value") == 1
 assert root_ctx.get("value") == 1
 root_ctx.dispose()
 ```
 
-`delete("")` 和 `delete_many([""])` 会因框架的 register 字段而在任何值被删除前报错；应删除仅含 assign 字段的业务子树。删除 container 保留声明、继承值、隔离 barrier 和 effect。通过 `set`、`register` 或 `set_many` 给根赋值会被拒绝，因为根是 container。
+`delete("")` 会因框架的 register 字段而在任何值被删除前报错；应删除仅含 assign 字段的业务子树。删除 container 保留声明、继承值、隔离 barrier 和 effect。通过 `set` 或 `register` 给根赋值会被拒绝，因为根是 container。
 
-### 批量更新
+### 按路径操作
 
-`set_many` 会在写入前校验全部路径和写入模式；`delete_many` 会在删除前消费并校验全部输入路径，收集其后代叶子。预检失败时 binding 保持不变。实际应用修改时发生的错误或重入副作用不会触发回滚。先删除再更新是两次独立调用，不构成组合事务。
+`entry_def(path)`、`set(path, value)`、`delete(path)` 和 `register(path, value)` 每次只指定一个路径。
+处理多个路径时可逐项调用。每次注册都有独立的提前撤销函数；后续调用失败不会撤销先前的操作。
+删除一个容器时，存储区仍会先检查所有后代的写入模式。
 
+存储区将应用内的每个有效路径固定为 leaf 或 container 之一，Context 数据不能改变这个角色：删除 value 不会让对应路径变成 container，删除 container 的局部值也不会让对应路径可以写入 leaf value。只要任一匹配声明仍然有效，该路径的角色和写入模式就不能改变。获取容器时只查路径索引，不读取后代；查询容器内容时才需要遍历子条目。
 
-`register_many(mapping)` 安装多个 register 字段，返回一个归 Context 所有的 disposer。
-安装前检查全部路径和模式；安装冲突时撤销本批次已经装入的注册，保留此前存在的值。
-清理按注册的逆序执行，即使某项清理失败也继续处理其余项，最后汇总错误。
-不会调用所存对象自身的清理方法。
-
-```python
-ctx.declare(
-    {
-        "services": {
-            "format": Schema.leaf(mode="register"),
-            "parse": Schema.leaf(mode="register"),
-        }
-    }
-)
-remove_services = ctx.register_many({"services.format": str, "services.parse": int})
-assert ctx.get("services.parse")("42") == 42
-remove_services()  # 可提前撤销；所属 Context 释放时也会自动清理。
-```
-
-`ctx.resolve_entries(fields, role=...)` 和 `schema.resolve_entries(...)` 按输入顺序
-返回声明 Entry，保留重复项，只解析声明、不读取值。Entry 用于观察声明，不作为写入句柄；
-写入仍接受路径或 Ref。
-
-Schema 将应用内的每个有效路径固定为 leaf 或 container 之一，Context 数据不能改变这个角色：删除 value 不会让对应路径变成 container，删除 container 的局部值也不会让对应路径可以写入 leaf value。只要任一匹配声明仍然有效，该路径的角色和写入模式就不能改变。Context 只保存平铺的 leaf binding；访问 container 时先遍历 Schema，再读取相应的 binding。
-
-用户提供的 mapping 始终是原子的 leaf。更深的 Ref 属于 Schema 定义的 container，并不会创建运行时结构：
+用户提供的 mapping 始终是原子的 leaf。更深的路径属于存储区定义的 container，并不会创建运行时结构：
 
 ```python
-ctx.set(R.resolve("settings"), {"theme": "dark"})  # 一个以 mapping 为值的 leaf
-ctx.set(R.resolve("user.name"), "Ada")  # 一个结构 branch 和 leaf
+ctx = Context()
+ctx.declare({"settings": leaf(), "user": {"name": leaf()}})
+ctx.set("settings", {"theme": "dark"})  # 一个以 mapping 为值的 leaf
+ctx.set("user.name", "Ada")  # 一个结构 branch 和 leaf
 ```
 
-所有读取操作都接受 `local=True`，用于只检查 `ctx.scope` 对应的第一项 Identity；默认读取 当前 Scope 及其父链 上的有效视图。Context CRUD 不接受单独的 Scope 参数；需要在其他 Scope 读写数据时，应使用绑定到目标 Scope 的 Context。
+对于分层字段，`local=True` 只检查 `ctx.scope` 对应的第一项 Identity；默认读取 当前 Scope 及其父链 上的有效视图。Context CRUD 不接受单独的 Scope 参数；需要在其他 Scope 读写数据时，应使用绑定到目标 Scope 的 Context。
 
 ## Context 生命周期与 Scope 查找 {#scope}
 
 `Context.fork()`、`Context.derive()` 创建基础 `Context` 实例，`Scope.fork()`
 创建基础 `Scope` 实例，不传播接收者的 Python 子类。业务扩展使用 facet 与组合。
 
-Context 的 parent 决定生命周期归属以及共享的 Schema 和 Store；Scope 的 parent
+Context 的 parent 决定生命周期归属以及共享的存储区；Scope 的 parent
 决定可见性。两者独立：销毁 Context 会关闭它拥有的子级，不会关闭所有使用其 Scope 的 Context。
 
 - `ctx.fork()` 创建共享 `ctx.scope` 的生命周期子级。
 - `ctx.fork(scope=scope)` 选择已有 Scope。
 - `ctx.derive()` 创建生命周期子级及继承 `ctx.scope` 的新 Scope。
 - `ctx.fork(scope=scope.fork())` 选择其他可见性父级。
-- `ctx.fork(scope=Scope())` 创建独立 Scope，不继承值或框架默认配置；生命周期仍由 `ctx` 管理。
+- `ctx.fork(scope=ctx.root.scope.fork())` 在根 Scope 下创建另一个分支，仍继承根的数据与默认配置，但不继承其他分支的局部值。
+
+`Context(parent=ctx, scope=...)` 和 `ctx.fork(scope=...)` 指定的 Scope 必须是
+`ctx.root.scope` 或其后代，不必是 `ctx.scope` 的后代。传入无关的 `Scope()` 会抛出
+`ValueError`。需要独立的数据和默认配置时，请创建新的根 `Context()`。
 
 `Scope(*, label=None, parent=None)` 不可变，最多有一个 parent。
 `scope.fork(label=...)` 创建子级。`scope.find(label)` 从当前 Scope 向根查找，
@@ -346,28 +300,31 @@ Context 的 parent 决定生命周期归属以及共享的 Schema 和 Store；Sc
 绑定按规范化后的序列及自身的 `blocked` 标记比较，不额外保留原始输入序列。
 `ScopeBinding()` 默认创建一个私有、不阻断的 Identity。ScopeBinding 对象不可变，但可以替换 Scope 上的绑定。未绑定 Scope 的首次写入会建立私有绑定；读取不创建绑定或存储。
 
-用 `ctx.binding(ref, scope=None)` 查询已声明叶子字段（路径或 Ref）的绑定，
+用 `ctx.binding(path, scope=None)` 查询已声明叶子字段（路径）的绑定，
 用 `compose.binding(scope)` 查询 Compose 的绑定。两者只返回指定 Scope
 自身的不可变绑定；未绑定时返回 `None`，不向祖先查找，也不创建存储。
-Context 默认使用 `ctx.scope`，始终查询自己的 Store。绑定可以在首次写入前就已存在，
+Context 默认使用 `ctx.scope`，始终查询自己的存储区。绑定可以在首次写入前就已存在，
 也可以在最后一个值或 Layer 被移除后保留。
 
-`ctx.bind({target: binding})` 的 target 可以是已声明的叶子路径或 Ref；
-使用 Compose 对象作为 target 时，配置其贡献层，不替换 Context 中的值。
-直接传 Identity 等价于 `ScopeBinding((identity,))`。未指定的目标保持不变。
-构造 Context、调用 `fork()` 或 `derive()` 都可以传入 `bindings`。
+`ctx.bind(path, binding)` 只修改当前 Scope 中一个分层叶子字段的绑定。
+要配置 Compose 的贡献层，请直接调用 `compose.bind(ctx.scope, binding)`，这不会替换 Context 中的值。
+直接传 Identity 等价于 `ScopeBinding((identity,))`。
+构造 Context、调用 `fork()` 或 `derive()` 时可传入 `bindings={path: binding}`。
+键只能是路径字符串，不能是 Compose 对象。所有路径和绑定都通过检查后才会应用。
+如果 facet 创建时就需要特定贡献层，先用 `scope = ctx.scope.fork()` 创建 Scope，
+调用 `compose.bind(scope, binding)`，再用 `ctx.fork(scope=scope, facet_factory=...)` 创建子级。
 根 Context 先声明框架路径，再应用绑定，然后写入默认值，最后创建 facet。
 `ctx.derive()` 等价于 `ctx.fork(scope=ctx.scope.fork())`。要指定 Scope，请用 `fork()`。
 两种 `bind` 都是赋值操作，不返回撤销函数。
-`ctx.bind({"x": None})` 移除本地绑定，恢复父级查找。共享该 Scope 的 Context 都会看到修改，
+`ctx.bind("x", None)` 移除本地绑定，恢复父级查找。共享该 Scope 和存储区的 Context 都会看到修改，
 释放调用方不会撤销修改。旧值不迁移；最后一个保留该 Identity 的 Scope 释放它时，数据随之释放。
 每个目标使用独立的列表，因此不同字段可以明确选择不同的优先级：
 
 ```python
-from slyme.context import Context, Identity, Schema, ScopeBinding
+from slyme.context import Context, Identity, ScopeBinding, leaf
 
 root = Context()
-root.declare({"settings": {"timeout": Schema.leaf(), "mode": Schema.leaf()}})
+root.declare({"settings": {"timeout": leaf(), "mode": leaf()}})
 root.set("settings.timeout", 30)
 
 feature_id = Identity("feature")
@@ -392,6 +349,11 @@ agent.set("settings.timeout", 60)  # 写入私有的第一项
 assert mixin.get("settings.timeout") == 45
 agent.delete("settings.timeout")
 assert agent.get("settings.timeout") == 45
+agent.bind("settings.timeout", ScopeBinding(blocked=True))
+assert not agent.exists("settings.timeout")
+agent.bind("settings.timeout", None)
+assert agent.get("settings.timeout") == 30
+assert agent.get("settings.mode") == "fast"
 root.dispose()
 ```
 
@@ -402,7 +364,7 @@ root.dispose()
 
 数据清理不会重置绑定配置。保留的 Scope 仍保有其有序列表和阻断规则，已释放的值不会复活。
 显式绑定保留其可达的数据槽，直到该 Scope 没有 viewer；这不会延长注册项或外部资源的生命周期，
-它们仍由原来的精确 disposer 撤销。最后一份 Schema 声明撤销后，该字段的绑定会被清除。
+它们仍由原来的精确 disposer 撤销。最后一份 路径声明撤销后，该字段的绑定会被清除。
 这些规则表达可见性，不是安全边界。
 
 可重载插件应使用自己的 Context 管理声明、注册、贡献和清理。dispose 不会撤销对共享
@@ -414,41 +376,48 @@ assign 值的任意写入、对象修改或文件与网络副作用。复用 Ide
 字段声明为 `mode="register"` 后才能使用 `register()`；绑定的 identity 尚无值时允许注册。调用它的 Context 拥有这次安装并在 dispose 时撤销；返回的幂等 disposer 可用于提前移除：
 
 ```python
-request_schema = Schema({"request": {"abort": Schema.leaf(mode="register")}})
-remove_schema = agent.declare(request_schema)
-remove = agent.register(request_schema.resolve("request.abort"), abort_controller)
+agent = Context()
+request_declaration = {"request": {"abort": leaf(mode="register")}}
+remove_declaration = agent.declare(request_declaration)
+remove = agent.register("request.abort", abort_controller)
 try:
     run_request()
 finally:
     remove()
-    remove_schema()
+    remove_declaration()
+    agent.dispose()
 ```
 
-继承的值可以被 child Scope 的注册遮蔽。共享同一局部 identity 的 Context 不能注册多个相互竞争的值，必须先撤销已有注册再安装新值。`set()`、`set_many()`、`delete()` 和 `delete_many()` 都拒绝 `register` 字段，即使当前没有局部值；删除 container 时，只要任一后代是 `register` 字段，整个操作都会被拒绝。`assign` 字段则拒绝 `register()`。这些模式约束绑定的修改方式，不限制所存对象自身是否可变。
+继承的值可以被 child Scope 的注册遮蔽。共享同一局部 identity 的 Context 不能注册多个相互竞争的值，必须先撤销已有注册再安装新值。`set()` 和 `delete()` 都拒绝 `register` 字段，即使当前没有局部值；删除 container 时，只要任一后代是 `register` 字段，整个操作都会被拒绝。`assign` 字段则拒绝 `register()`。这些模式约束绑定的修改方式，不限制所存对象自身是否可变。
 
-Context 强持有 binding 表。注册 disposer 捕获 Binding、Scope 和安装 token，不持有 Store 或内部值记录。调用时，其闭包在 `finally` 中释放 Binding 引用，即使清理失败也会释放；异常 traceback 可能另外持有方法栈帧。尚未调用时，它会保留 Binding 及其中剩余的 identity 数据。最终撤销 Schema 声明会清空整个 Binding，最后一个 viewer 退出时 Scope 释放会清空对应 identity 数据，这些操作不受外部 disposer 持有的影响。
+分层字段的注册撤销前，写入它的 Scope 必须保留同一个首项 Identity。这一约束适用于共享该 Scope 和存储区的所有 Context，包括 `fork(bindings=...)`。解绑或将首项 Identity 移到后备位置都会引发 `ContextPathError`。写入方可以调整后备 Identity 和 `blocked`；共享该 Identity 的其他 Scope 仍可解绑或换绑。
+
+Context 在应用绑定前会对整批绑定做一次检查。存储区的修改操作不支持重入。操作完成前，迭代器和对象析构回调不得修改同一存储区，即使通过其他 Context 也不行。Slyme 不对此做运行时检查。
+
+注册清理针对最初的叶子条目、Identity 和 token，而不是该路径当前的声明。即使外部仍持有 disposer，撤销最后一份声明也会清空叶子的存储。对于分层字段，最后一个持有某个 Identity 的 Scope 退出时，也会清空该 Identity 的数据。
 
 ## 注册能力 {#capabilities}
 
-函数、Node 和服务对象都可以存入 register 模式字段。通过显式 Ref 获取后，按其正常参数调用。查找遵循访问方 Context 的 Scope；所存值保持原有身份，不会自动绑定或执行。可以用一个 sequential 子 Context 同时管理声明和注册，释放时先撤销值，再撤销声明。
+函数、Node 和服务对象都可以存入 register 模式字段。通过显式路径获取后，按其正常参数调用。查找遵循访问方 Context 的 Scope；所存值保持原有身份，不会自动绑定或执行。可以用一个 sequential 子 Context 同时管理声明和注册，释放时先撤销值，再撤销声明。
 
 ```python
 from collections.abc import Callable
 
-from slyme.context import Context, Ref, Schema
+from slyme.context import Context, leaf
 
 root = Context()
 owner = root.fork()
-owner.declare({"services": {"greet": Schema.leaf(mode="register")}})
-greet: Ref[Callable[[str], str]] = owner.resolve("services.greet")
+owner.declare({"services": {"greet": leaf(mode="register")}})
+greet = "services.greet"
 owner.register(greet, lambda name: f"Hello, {name}")
 child = root.derive()
-assert child.get(greet)("Slyme") == "Hello, Slyme"
+callback: Callable[[str], str] = child.get(greet)
+assert callback("Slyme") == "Hello, Slyme"
 owner.dispose()
 root.dispose()
 ```
 
-局部操作使用普通函数；需要参数绑定、Auto 或高阶组合时再使用 Node。调用注册的 Node 时，先通过 `task = child.get(task_ref)` 获取，再调用 `task(child, **overrides)`。Context 字段通过 `get()` 访问，不会变成对象属性。
+局部操作使用普通函数；需要参数绑定、Auto 或高阶组合时再使用 Node。调用注册的 Node 时，先通过 `task = child.get(task_path)` 获取，再调用 `task(child, **overrides)`。Context 字段通过 `get()` 访问，不会变成对象属性。
 
 ## Effect 与 dispose
 
@@ -464,13 +433,13 @@ setup 和 cleanup 不得重入释放自身、所属 Context 或其祖先，也�
 
 dispose Context 后，它会从 当前 Scope 及其父链 中每个 Scope 的 viewer 集合移除，但不会解除或销毁 `ctx.scope`。通过 `set()` 安装的值，只要同一应用根内仍有活跃 Context 能看到对应的 Context-binding identity，就会继续存储；通过 `register()` 安装的值还会在 owner Context 或其精确 disposer 执行时移除。Compose entry 同样保留到各自的精确 disposer 执行。数据仍然可见并不保证值中的外部资源仍处于打开状态：拥有该资源的 effect 可能已经关闭它。资源所有权应覆盖每个可能使用它的 Context，并且调用方应确定性地 dispose 子 Context，而不是依赖垃圾回收。
 
-Context binding 按 identity 记录仍被观察的 Scope，最后一个 viewer 退出时会清除其值，无须扫描无关的 Scope 绑定。直接复用仍被持有的 Scope，或将它作为祖先使用，都会重新登记 viewer 并保留原有 identity 绑定；已经清除的值不会恢复。
+分层字段按 identity 记录仍被观察的 Scope，最后一个 viewer 退出时会清除其值，无须扫描无关的 Scope 绑定。直接复用仍被持有的 Scope，或将它作为祖先使用，都会重新登记 viewer 并保留原有 identity 绑定；已经清除的值不会恢复。
 
-每个应用使用弱键保存 usage 记录，包含 Context viewer 集合与参与绑定的 Schema leaf entry 集合。写入和隔离会登记 entry，普通继承读取不会。删除 container 时先校验后代模式，再将后代 entry 与索引求交集，访问对应 binding。删除值保留索引条目、identity 持有关系和隔离 barrier。最后一个 viewer 退出时释放 identity 持有关系，但保留 Scope 的绑定历史。Schema 最终撤销字段时，所有使用它的应用都会移除对应的精确 binding，并从活跃绑定的索引中移除该 entry。
+每个存储区以 Scope 为弱键保存 usage 记录，包含 Context viewer 集合和已绑定的路径集合。只有写入或绑定分层叶子时才会登记路径，解绑时移除该路径。删除 container 时先校验所有后代的写入模式，再对选中的每个 leaf 执行一次删除，不依赖 viewer 索引。删除值保留索引条目、identity 持有关系和隔离 barrier。最后一个 viewer 退出时释放 identity 持有关系，但保留 Scope 的绑定历史。撤销最后一份声明时，存储区会清除相关绑定，并从活跃 Scope 的索引中移除该路径。
 
-复用已释放的 Scope（包括作为祖先）时，只访问其记录的 entry 来恢复仍然存在的 identity 持有关系，不扫描 Schema，也不枚举弱键。恢复和释放会顺便移除失效的历史 entry；同路径重新声明会创建不同的 entry，不继承旧绑定。外部仍持有的闲置 Scope 可能保留已撤销的 entry，直到再次使用或被回收。已经清除的值不会恢复。数据 binding 不保证清理顺序；需要有序清理的依赖应由 effect 管理。
+复用已释放的 Scope（包括作为祖先）时，只按记录的路径查找叶子，恢复仍然存在的 identity 持有关系，不扫描存储区，也不枚举弱键。此时也会移除 Scope 闲置期间已失效的路径记录。同路径重新声明会创建不同的 entry，不继承旧绑定。已经清除的值不会恢复。数据 binding 不保证清理顺序；需要有序清理的依赖应由 effect 管理。
 
-Scope viewer 和 binding identity 直接使用集合记录持有者。Context dispose 会移除自己的 viewer 登记，再释放各个 binding 中不再被观察的 Scope；最后一个绑定的 Scope 退出时，移除 identity 及其数据。这些内部登记不为每个成员分配撤销回调。某项清理失败不会阻止其余 binding 和 Scope 的清理，后续调用 Context dispose 会重现最终失败。如果归属项清理和 Scope 释放都失败，Scope 释放的第一个错误会保留为汇总异常的 cause。如果某个 Scope 在值的析构期间重新获得 viewer，后续清理会保留新 viewer 仍可见的数据。
+Scope viewer 和 binding identity 直接使用集合记录持有者。Context dispose 会移除自己的 viewer 登记，再释放各个 binding 中不再被观察的 Scope；最后一个绑定的 Scope 退出时，移除 identity 及其数据。这些内部登记不为每个成员分配撤销回调。某项清理失败不会阻止其余 binding 和 Scope 的清理，后续调用 Context dispose 会重现最终失败。如果归属项清理和 Scope 释放都失败，Scope 释放的异常会向外传播，先前的清理异常保留在它的 `__context__` 中。
 
 ## Compose
 
@@ -481,7 +450,7 @@ Scope viewer 和 binding identity 直接使用集合记录持有者。Context di
 查询接收与 `layers(scope)` 相同的实时 `ComposeView`，可重复迭代。直接迭代得到 Layer；`view.items()` 给出 Identity 和 Layer，`view.identities()` 还包括尚无登记的可见 Identity。省略 Scope 时只枚举有登记的 Identity。
 
 ```python
-from slyme.context import Compose, Context, Schema
+from slyme.context import Compose, Context, leaf
 
 
 class ValueLayer(dict):
@@ -495,7 +464,7 @@ class ValueLayer(dict):
 
 
 root = Context()
-root.declare({"tools": Schema.leaf(mode="register")})
+root.declare({"tools": leaf(mode="register")})
 tools = Compose(
     factory=lambda _: ValueLayer(),
     query=lambda layers: tuple(value for layer in layers for value in layer.values()),
@@ -526,9 +495,9 @@ root.dispose()
 
 每次成功登记都保留唯一 token 和贡献来源 Scope，直到精确撤销。Compose 返回 `once()` 包装的 disposer，负责移除登记记录，在最终登记退出时移除层，调用 Layer disposer，最后释放 Scope。Layer disposer 不需要另行包装 `once()`。层的清理依据是登记存活状态，而不是层的大小、计算结果或真假值；`len(compose)` 返回活跃登记数量。拒绝登记时必须保持层数据不变。登记应通过 Compose，不要直接调用查询返回的 Layer 的 register。Layer 登记和撤销不得显式重入所属 Compose 的修改操作，框架不对任意层内修改提供事务回滚。清理失败会抛给调用方；重复调用 disposer 重现同一错误，但不重试清理。
 
-`compose.bind(scope, binding)` 直接替换指定 Scope 的绑定，传入 `None` 移除绑定。已有注册仍归原 Identity；撤销只清理原注册。要同时配置多个 Compose 和字段，请使用 `ctx.bind(bindings)`。
+`compose.bind(scope, binding)` 直接替换指定 Scope 的绑定，传入 `None` 移除绑定。已有注册仍归原 Identity；撤销只清理原注册。
 
-`ctx.effect(lambda: ctx.get(ref).register(target_scope, value))` 通过 ctx.scope 获取 Compose，显式选择登记层，并负责撤销，即使 target_scope 与它无关。Context 叶子被替换后，disposer 仍指向原 Compose。直接调用 compose.register 时由调用方负责所有权。子 Context 可以在相同路径登记另一个 Compose，获得独立集合。
+`ctx.effect(lambda: ctx.get(path).register(target_scope, value))` 通过 ctx.scope 获取 Compose，显式选择登记层，并负责撤销，即使 target_scope 与它无关。Context 叶子被替换后，disposer 仍指向原 Compose。直接调用 compose.register 时由调用方负责所有权。子 Context 可以在相同路径登记另一个 Compose，获得独立集合。
 
 ## 结构化操作与投影
 
@@ -536,47 +505,64 @@ Context 处理路径和值；Tree 投影由 Tree 工具和 Node 完成。
 路径列表直接使用 `[ctx.get(field) for field in fields]`；任意结构可以使用当前的数据 Tree 规则：
 
 ```python
-from slyme.context import DATA_TREE_REF
+from slyme.context import Context, leaf
 from slyme.tree import map as tree_map
 
-rules = ctx.get(DATA_TREE_REF).resolve(ctx.scope)
+ctx = Context()
+ctx.declare({"user": {"name": leaf(), "age": leaf()}})
+ctx.set("user.name", "Ada")
+ctx.set("user.age", 36)
+rules = ctx.get("$.tree.data.rules").resolve(ctx.scope)
 values = tree_map(ctx.get, {"name": "user.name", "age": "user.age"}, rules=rules)
 ```
 
 仅读取局部值时，传入 `lambda field: ctx.get(field, local=True)`。
-纯读取保留存储的原始值，包括 awaitable。`eval_tree` 用于求值：字符串保持原样，
-Ref 会读取并等待其中的 awaitable，Node 可以被执行，因此不能直接替换纯读取。
-Node 返回值投影使用 `.to(...)`；显式赋值可以组合 Tree 遍历与 `set_many`。
+纯读取保留原始值，包括 awaitable。`eval_tree` 要求每个叶子都有求值器；默认将字符串作为路径读取并等待结果，也会执行 Node，不能用它替代纯读取。
+Node 返回值投影使用 `.to(...)`；显式赋值可以遍历 Tree 并逐项调用 `ctx.set(path, value)`。
 Context 不再提供 `extract/update_tree`。
 
 `ContextView` 只提供 `get/exists/keys/to_dict/flatten`，用于读取和自省子树。它仅保存 Context 与路径前缀并转发读取，不独立管理数据、Scope 或生命周期操作。只读属性 `context` 和 `path` 暴露所属 Context 与绝对路径（根路径为空字符串），释放后仍可访问，但不能据此读取已释放的数据。View 不依赖 Tree 配置。
 
-`Context.flatten(ref=None, *, local=False)` 接受字符串或 Ref 指定的 container 路径，省略时选择根。ContextView 的 `flatten()` 将自身前缀转发给这个方法。两者都返回绝对 Ref 键，不复制 leaf value。
+`Context.flatten(path=None, *, local=False)` 接受字符串指定的 container 路径，省略时选择根。ContextView 的 `flatten()` 将自身前缀转发给这个方法。两者都返回绝对路径字符串，不复制 leaf value。
 
-`keys()`、`ContextView` 和 `to_dict()` 会先遍历 Schema 结构，再读取平铺的 leaf 单元。因此非根的空 container 的声明角色保持稳定，但不会出现在有效数据视图中；根 View 始终可取得。`to_dict()` 将可见 Context leaf 投影为嵌套的普通字典，适合展示或序列化；在不同 Schema 之间，该投影无法区分以 mapping 为值的 leaf 与内容相同的嵌套 Context 路径。`flatten()` 则返回准确的 `dict[Ref, Any]` 可见 leaf 映射：
+对于已声明的容器，`exists()` 始终为真，`get()` 始终返回实时视图，`default` 和 `local` 都不影响这一查询。视图不会记住获取时传入的 `local`；每次读取时可以独立选择可见范围。`keys()` 和 `to_dict()` 保留空容器，`flatten()` 只包含有可见值的叶子。
 
 ```python
-leaf_schema = Schema({"settings": Schema.leaf()})
-tree_schema = Schema({"settings": {"theme": Schema.leaf()}})
+ctx = Context()
+ctx.declare({"group": {"empty": {}, "value": leaf()}})
+ctx.set("group.value", 1)
+child = ctx.derive()
+view = child.get("group", local=True)
+assert child.exists("group.empty", local=True)
+assert view.get("value") == 1
+assert view.keys(local=True) == ("empty",)
+assert view.to_dict(local=True) == {"empty": {}}
+assert view.flatten(local=True) == {}
+ctx.dispose()
+```
+
+`to_dict()` 将可见 Context leaf 投影为嵌套的普通字典，适合展示或序列化；在不同存储区之间，该投影无法区分以 mapping 为值的 leaf 与内容相同的嵌套 Context 路径。`flatten()` 则返回准确的 `dict[str, Any]` 可见 leaf 映射：
+
+```python
+leaf_declaration = {"settings": leaf()}
+tree_declaration = {"settings": {"theme": leaf()}}
 mapping_leaf = Context()
-mapping_leaf.declare(leaf_schema)
-mapping_leaf.set_many({leaf_schema.resolve("settings"): {"theme": "dark"}})
+mapping_leaf.declare(leaf_declaration)
+mapping_leaf.set("settings", {"theme": "dark"})
 nested_path = Context()
-nested_path.declare(tree_schema)
-nested_path.set_many({tree_schema.resolve("settings.theme"): "dark"})
+nested_path.declare(tree_declaration)
+nested_path.set("settings.theme", "dark")
 
 assert mapping_leaf.get("settings") == nested_path.to_dict("settings")
 assert mapping_leaf.flatten() == {
     **mapping_leaf.get("$").flatten(),
-    leaf_schema.resolve("settings"): {"theme": "dark"},
+    "settings": {"theme": "dark"},
 }
-assert nested_path.get("settings").flatten() == {
-    tree_schema.resolve("settings.theme"): "dark"
-}
+assert nested_path.get("settings").flatten() == {"settings.theme": "dark"}
 ```
 
-两者默认解析绑定 Scope 的 Identity 列表与父链上的有效视图，也都接受 `local=True`。`ContextView` 只接受相对字符串路径；空字符串表示 View 自身，也是 `keys()` 和 `to_dict()` 的默认路径。绝对 Ref 直接交给 Context 查询。View 的 `flatten()` 仍返回以 Schema 绝对 Ref 为键的字典。两种方法都不会复制 leaf value。
-创建新根并声明所有被复制的路径后，调用 `snapshot.set_many(ctx.flatten("app"))` 物化值；这里选择 `app` 等业务子树，复制的字段必须全部采用 `assign` 模式；整根 flatten 还包含 register 模式的框架配置。
+两者默认解析绑定 Scope 的 Identity 列表与父链上的有效视图，也都接受 `local=True`。`ContextView` 只接受相对字符串路径；空字符串表示 View 自身，也是 `keys()` 和 `to_dict()` 的默认路径。绝对路径直接交给 Context 查询。View 的 `flatten()` 仍返回以存储区绝对路径为键的字典。两种方法都不会复制 leaf value。
+创建新根并声明所有被复制的路径后，遍历 `ctx.flatten("app").items()`，逐项调用 `snapshot.set(path, value)` 物化值；这里选择 `app` 等业务子树，复制的字段必须全部采用 `assign` 模式；整根 flatten 还包含 register 模式的框架配置。
 `register` 字段需要在新 owner 上显式调用 `register()`，快照不会转移所有权。
 新应用根默认获得新的 Scope，因此看不到目标为源 Scope 的
 contribution；显式复用该 Scope 会共享 Compose 可见性，但不同 Context 根仍不会共享

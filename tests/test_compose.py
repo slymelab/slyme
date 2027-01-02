@@ -15,13 +15,13 @@ from slyme.context import (
     ComposeView,
     Context,
     Identity,
-    Schema,
     Scope,
     ScopeBinding,
+    leaf,
 )
 from tests.compose_helpers import ValueLayer, collect_values, first_value, merge_values
 
-R = Schema({"hooks": Schema.leaf(), "tools": Schema.leaf()})
+R = {"hooks": leaf(), "tools": leaf()}
 
 
 def test_composition_exports_its_layer_protocol() -> None:
@@ -421,7 +421,7 @@ def test_compose_retains_scope_and_value_until_exact_disposal() -> None:
     scope = Scope()
     value = Value()
     scope_ref = weakref.ref(scope)
-    value_ref = weakref.ref(value)
+    value_path = weakref.ref(value)
     dispose = values.register(scope, value)
 
     del scope
@@ -429,14 +429,14 @@ def test_compose_retains_scope_and_value_until_exact_disposal() -> None:
     gc.collect()
 
     assert scope_ref() is not None
-    assert value_ref() is not None
+    assert value_path() is not None
     assert len(values) == 1
 
     dispose()
     gc.collect()
 
     assert scope_ref() is None
-    assert value_ref() is None
+    assert value_path() is None
     assert len(values) == 0
     dispose()
 
@@ -448,14 +448,14 @@ def test_compose_disposer_does_not_retain_an_already_removed_value() -> None:
     values = Compose(factory=ValueLayer, query=collect_values)
     scope = Scope()
     value = Value()
-    value_ref = weakref.ref(value)
+    value_path = weakref.ref(value)
     dispose = values.register(scope, value)
 
     dispose()
     del value
     gc.collect()
 
-    assert value_ref() is None
+    assert value_path() is None
     dispose()
 
 
@@ -511,7 +511,7 @@ def test_layer_disposer_owns_cleanup_state_and_releases_it_after_disposal() -> N
     class Layer:
         def register(self, registration, /, value):
             def dispose():
-                assert value is value_ref()
+                assert value is value_path()
                 assert scope_ref() is not None
                 assert not values._buckets
                 calls.append("disposed")
@@ -520,20 +520,20 @@ def test_layer_disposer_owns_cleanup_state_and_releases_it_after_disposal() -> N
 
     values = Compose(factory=lambda _: Layer())
     scope, value = Scope(), Value()
-    scope_ref, value_ref = weakref.ref(scope), weakref.ref(value)
+    scope_ref, value_path = weakref.ref(scope), weakref.ref(value)
     dispose = values.register(scope, value)
     layer_ref = weakref.ref(next(iter(values.layers())))
     del scope, value
     gc.collect()
     assert scope_ref() is not None
-    assert value_ref() is not None
+    assert value_path() is not None
 
     dispose()
     dispose()
     gc.collect()
     assert len(calls) == 1
     assert scope_ref() is None
-    assert value_ref() is None
+    assert value_path() is None
     assert layer_ref() is None
 
 
@@ -595,11 +595,11 @@ def test_bucket_cleanup_failure_is_replayed_without_removing_a_new_bucket(
 
 def test_context_identity_cleanup_clears_value_and_preserves_new_tokens() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf(mode="register")}))
+    root.declare({"value": leaf(mode="register")})
     identity = Identity(blocked=True)
     child = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
-    binding = root._store._data[root.resolve_entry("value")]
-    remove = root._store.register(child.scope, root.resolve_entry("value"), "old")
+    binding = root._store._entry("value")
+    remove = root._store.register(child.scope, "value", "old")
     assert binding._scope_bindings[child.scope].identities[0].blocked
 
     child.dispose()
@@ -650,43 +650,43 @@ def test_context_fork_shares_scope_unless_one_is_explicit() -> None:
 
 
 def test_context_data_and_scope_identity_are_orthogonal() -> None:
-    ref = R.resolve("tools")
+    path = "tools"
     root = Context()
     root.declare(R)
     left_id, right_id = Identity(), Identity()
-    left = root.fork(scope=Scope(), bindings={ref: left_id})
-    right = root.fork(scope=Scope(), bindings={ref: right_id})
-    combined = root.fork(
-        scope=Scope(), bindings={ref: ScopeBinding((Identity(), left_id, right_id))}
+    left = root.derive(bindings={path: left_id})
+    right = root.derive(bindings={path: right_id})
+    combined = root.derive(
+        bindings={path: ScopeBinding((Identity(), left_id, right_id))}
     )
-    left.set(ref, "left")
-    right.set(ref, "right")
-    assert left.get(ref) == "left"
-    assert right.get(ref) == "right"
-    assert combined.get(ref) == "left"
-    left.delete(ref)
-    assert combined.get(ref) == "right"
+    left.set(path, "left")
+    right.set(path, "right")
+    assert left.get(path) == "left"
+    assert right.get(path) == "right"
+    assert combined.get(path) == "left"
+    left.delete(path)
+    assert combined.get(path) == "right"
     root.dispose()
 
 
 def test_independent_context_roots_do_not_share_data_with_the_same_scope() -> None:
-    ref = R.resolve("tools")
+    path = "tools"
     scope = Scope(label="shared-identity")
     left = Context(scope=scope)
     left.declare(R)
     right = Context(scope=scope)
     right.declare(R)
 
-    left.set(ref, "left")
+    left.set(path, "left")
 
-    assert left.get(ref) == "left"
-    assert not right.exists(ref)
+    assert left.get(path) == "left"
+    assert not right.exists(path)
 
 
 def test_context_can_shadow_a_compose_as_an_ordinary_leaf() -> None:
-    tools_ref = R.resolve("tools")
+    tools_ref = "tools"
     root = Context()
-    root.declare(Schema({"tools": Schema.leaf(mode="register")}))
+    root.declare({"tools": leaf(mode="register")})
     inherited = Compose(factory=ValueLayer, query=collect_values)
     root.register(tools_ref, inherited)
     child = root.fork(scope=root.scope.fork(label="child"))
@@ -704,9 +704,9 @@ def test_context_can_shadow_a_compose_as_an_ordinary_leaf() -> None:
 
 
 def test_context_effect_owns_contributions_to_explicit_scopes() -> None:
-    hooks_ref = R.resolve("hooks")
+    hooks_ref = "hooks"
     root = Context()
-    root.declare(Schema({"hooks": Schema.leaf(mode="register")}))
+    root.declare({"hooks": leaf(mode="register")})
     hooks = Compose(factory=ValueLayer, query=collect_values)
     root.register(hooks_ref, hooks)
     child = root.fork(scope=root.scope.fork(label="child"))
@@ -732,17 +732,17 @@ def test_context_effect_owns_contributions_to_explicit_scopes() -> None:
 
 
 def test_flattened_context_shares_compose_but_not_scope_identity() -> None:
-    ref = R.resolve("hooks")
+    path = "hooks"
     ctx = Context()
     ctx.declare(R)
     hooks = Compose(factory=ValueLayer, query=collect_values)
-    ctx.set(ref, hooks)
+    ctx.set(path, hooks)
     hooks.register(ctx.scope, "handler")
 
     snapshot = Context()
     snapshot.declare(R)
-    snapshot.set_many({ref: ctx.get(ref)})
-    assert snapshot.get(ref) is hooks
+    snapshot.set(path, ctx.get(path))
+    assert snapshot.get(path) is hooks
     assert hooks.resolve(ctx.scope) == ("handler",)
     assert hooks.resolve(snapshot.scope) == ()
 

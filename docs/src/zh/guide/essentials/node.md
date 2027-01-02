@@ -5,7 +5,7 @@
 `task(ctx, **params)`。
 
 ```python
-from slyme.context import Context, Schema, ref
+from slyme.context import Context, leaf
 from slyme.node import node
 
 
@@ -16,9 +16,9 @@ def add(x: int, y: int = 2) -> int:
 
 ctx = Context()
 try:
-    ctx.declare({"input": Schema.leaf(), "total": Schema.leaf()})
+    ctx.declare({"input": leaf(), "total": leaf()})
     ctx.set("input", 3)
-    task = add.auto_partial(x=ref("input")).to(ref("total"))
+    task = add.auto_partial(x="input").to("total")
     assert task(ctx) == 5
     assert ctx.get("total") == 5
     assert add.func(x=3) == 5
@@ -46,9 +46,7 @@ def increment(ctx: Context, counter):
 作为第一个位置参数传入，业务参数始终按关键字传入。Node 调用入口的 Context 是仅位置
 参数，因此业务关键字也可以叫 `ctx`。框架不会隐式创建执行 Context。
 
-推荐工厂为 `node`、`auto` 和 `ref`。`Node`、`Ref` 仍用于类型注解和直接构造；Auto 标记类型
-是内部实现。通过 `field: Ref[int] = ref("count")` 提供预期类型，不使用 `ref[int](...)`。
-`ref` 只描述路径，不声明或读取数据。
+使用 `node` 和 `auto` 组装计算，Context 路径直接写成字符串。
 
 ## 参数绑定与配置
 
@@ -68,8 +66,7 @@ replace 中省略字段表示保留，None 表示清空。函数和 Context 模�
 这些配置操作都不会执行函数或求值 Auto。只保存显式绑定，缺省参数沿用 Python 原生默认值。
 
 `task.auto_partial(x=value)` 等价于 `task.partial(x=auto(value))`，每次调用才求值。
-后续 partial 和调用参数会先覆盖已有绑定，因此被覆盖的来源不会执行。字符串仍是普通值；
-读取 Context 数据需要显式使用 `ref("path")`。
+后续绑定和调用参数先覆盖已有绑定，被覆盖的来源不会执行。`partial(x="a")` 传入字面值，`auto_partial(x="a")` 在调用时读取路径 `a`。
 
 `func`、`inject_ctx`、`params`、`result_to`、`metadata` 都是只读属性。params 和 metadata 在 Node
 创建时形成浅层只读 mapping 快照。`decorate = node(params=bindings)` 暂时保留配置引用；
@@ -83,7 +80,7 @@ metadata 是名称到 `Metadata` 的映射，不参与业务参数求值。业�
 
 ## 返回值绑定
 
-单个 Ref 保存完整返回值；Ref Tree 按对应路径选择返回值：
+单个路径保存完整返回值；路径树 按对应路径选择返回值：
 
 ```python
 @node
@@ -91,12 +88,12 @@ def summarize(text: str):
     return {"summary": text[:80], "length": len(text)}
 
 
-whole = summarize.to(ref("result"))
-selected = summarize.to({"summary": ref("answer")})
+whole = summarize.to("result")
+selected = summarize.to({"summary": "answer"})
 plain = selected.to(None)
 ```
 
-目标路径需要事先声明，也接受字符串路径。Ref 叶子保存对应位置的完整对象，包括字典、
+目标路径需要事先声明。路径叶子保存对应位置的完整对象，包括字典、
 列表或 None。未选择的返回字段被忽略；选择的字段缺失则报错，不会静默跳过。
 使用执行 Context 的数据 Tree 规则完成投影。
 
@@ -106,10 +103,10 @@ plain = selected.to(None)
 注册归执行 Context 所有，在它释放时撤销；不会自动调用返回对象的清理方法，也不会延长
 Auto 子节点的资源生命周期。如果需要提前撤销的 disposer，仍显式使用 `ctx.register`。
 
-先检查全部选中的返回值路径和目标声明。重复 register 目标（包括字符串与 Ref 指向同一路径）
+先检查全部选中的返回值路径和目标声明。重复 register 目标
 在任何写入前报错；重复 assign 目标只保留最后一个值。
-输出 Tree 表达映射关系，不表达交错写入顺序：先调用 `register_many`，再调用 `set_many`，
-空组跳过。注册失败会撤销本组已安装的注册，赋值组不会开始。
+输出 Tree 表达映射关系，不表达交错写入顺序：先逐项调用 `ctx.register(path, value)`，
+再逐项调用 `ctx.set(path, value)`。注册失败时，Node 逆序撤销本次已安装的注册，不开始赋值。
 两组之间不提供整体事务：赋值失败不会撤销已经成功的注册或已完成的赋值。
 同一 identity 中重复注册仍会冲突。需要中间写入或特定交错顺序时，显式调用 Context 操作。
 
@@ -170,12 +167,12 @@ Auto 可能聚合多个失败，Node 原样传播这些异常组；取消异常�
 
 ## 参数与 Auto
 
-普通 Node 和 Ref 参数保持原对象。显式绑定 `auto(value)` 才按 Tree 规则解析已注册的求值叶子。
-每个 Auto 子 Node 在独立的派生 Context 中执行，并在值交给父函数前释放它。Ref 直接读取传入的
+非 Auto 参数保持原样。Auto 树的每个叶子都必须有精确类型匹配的求值器，否则在任何批次启动前抛出 `TypeError`。默认支持字符串路径和 Node，可通过 `$.eval.handlers` 注册更多类型。
+每个 Auto 子 Node 在独立的派生 Context 中执行，并在值交给父函数前释放它。路径 直接读取传入的
 Context。需要保留写入或资源时，显式调用 child(ctx)，不要依赖 Auto 的临时作用域。
 
 默认参数不扫描 Auto；普通未标记参数内的 Auto 也是数据。非 Auto 容器保持身份，Auto 容器按
-Tree 规则重建，但普通叶子和求值结果保持身份。每次调用都会重新求值，包括重试中的 wrapped 调用。
+Tree 规则重建，但求值结果保持身份。每次调用都会重新求值，包括重试中的 wrapped 调用。
 Auto 等待全部求值结束并聚合错误，不暴露部分成功结果。
 
 `sequential_exec(ctx, nodes)` 在同一 Context 中依次执行并丢弃结果；可绑定版本是

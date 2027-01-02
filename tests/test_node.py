@@ -7,8 +7,7 @@ from typing import Any
 
 import pytest
 
-from slyme.context import Context, ContextPathError, Ref, Schema
-from slyme.context.default import EVALUATORS_REF, INSPECTION_TREE_RULES_REF
+from slyme.context import Context, ContextPathError, leaf
 from slyme.execution import await_result
 from slyme.node import (
     AnyNode,
@@ -24,27 +23,25 @@ from slyme.tree import flatten
 from slyme.tree import iter as iter_leaves
 from slyme.utils.exception import BaseExceptionGroup
 
-R = Schema(
-    {
-        "auto": {
-            "async_temporary": Schema.leaf(mode="register"),
-            "dynamic": Schema.leaf(),
-            "inherited": Schema.leaf(),
-            "temporary": Schema.leaf(mode="register"),
-            "local": Schema.leaf(),
-        },
-        "async_value": Schema.leaf(),
-        "input": {
-            "base": Schema.leaf(),
-            "label": Schema.leaf(),
-            "value": Schema.leaf(),
-        },
-        "names": {"outer": Schema.leaf()},
-        "output": {"value": Schema.leaf()},
-        "sync": Schema.leaf(),
-        "value": Schema.leaf(),
-    }
-)
+R = {
+    "auto": {
+        "async_temporary": leaf(mode="register"),
+        "dynamic": leaf(),
+        "inherited": leaf(),
+        "temporary": leaf(mode="register"),
+        "local": leaf(),
+    },
+    "async_value": leaf(),
+    "input": {
+        "base": leaf(),
+        "label": leaf(),
+        "value": leaf(),
+    },
+    "names": {"outer": leaf()},
+    "output": {"value": leaf()},
+    "sync": leaf(),
+    "value": leaf(),
+}
 
 
 async def test_await_result_preserves_immediate_node_execution_and_identity() -> None:
@@ -138,8 +135,7 @@ async def test_await_result_composes_async_auto_and_layer_with_sync_parent() -> 
     ctx.dispose()
 
 
-def test_schema_integrates_with_auto_during_graph_assembly() -> None:
-    schema = Schema({"input": {"value": Schema.leaf()}})
+def test_explicit_lookup_and_deferred_auto_path_errors() -> None:
 
     @node(inject_ctx=True)
     def increment(ctx: Context, /, *, value: int) -> int:
@@ -147,38 +143,39 @@ def test_schema_integrates_with_auto_during_graph_assembly() -> None:
 
     ctx = Context()
     ctx.declare(R)
-    value_ref = schema.resolve("input.value")
-    ctx.set(value_ref, 4)
-    assert increment.partial(value=auto(value_ref))(ctx) == 5
+    value_path = "input.value"
+    ctx.set(value_path, 4)
+    assert increment.partial(value=auto(value_path))(ctx) == 5
 
-    def misspelled() -> AnyNode[int]:
-        return increment.partial(value=auto(schema.resolve("input.vlaue")))
-
-    with pytest.raises(ContextPathError) as caught:
-        misspelled()
-    assert caught.value.args == ("Context path 'input.vlaue' is not declared.",)
+    with pytest.raises(ContextPathError, match="input.vlaue"):
+        ctx.entry_def("input.vlaue")
+    misspelled = increment.auto_partial(value="input.vlaue")
+    with pytest.raises(BaseExceptionGroup) as caught:
+        misspelled(ctx)
+    assert isinstance(caught.value.exceptions[0].exceptions[0], ContextPathError)
+    ctx.dispose()
     ctx.dispose()
 
 
-def test_prebuilt_node_uses_schema_declared_after_runtime_fork() -> None:
-    plugin_schema = Schema({"plugin": {"value": Schema.leaf()}})
+def test_prebuilt_node_uses_path_declared_after_runtime_fork() -> None:
+    plugin_declaration = {"plugin": {"value": leaf()}}
 
     @node(inject_ctx=True)
     def read(ctx: Context, /, *, value: int) -> int:
         return value
 
-    plugin_ref = plugin_schema.resolve("plugin.value")
-    graph = read.partial(value=auto(plugin_ref))
+    plugin_path = "plugin.value"
+    graph = read.partial(value=auto(plugin_path))
     root = Context()
     turn = root.fork()
 
-    root.declare(plugin_schema)
-    turn.set(plugin_ref, 4)
+    root.declare(plugin_declaration)
+    turn.set(plugin_path, 4)
 
     assert graph(turn) == 4
 
 
-def test_auto_evaluation_for_refs_nodes_and_nested_containers() -> None:
+def test_auto_evaluation_for_paths_nodes_and_nested_containers() -> None:
     calls: list[str] = []
 
     @node(inject_ctx=True)
@@ -197,19 +194,20 @@ def test_auto_evaluation_for_refs_nodes_and_nested_containers() -> None:
 
     ctx = Context()
     ctx.declare(R)
-    ctx.set(R.resolve("input.base"), 4)
+    ctx.set("input.base", 4)
     graph = parent.partial(
         payload=auto(
             {
-                "raw": R.resolve("input.base"),
-                "computed": child.partial(offset=auto(R.resolve("input.base"))),
-                "constant": [1, 2],
+                "raw": "input.base",
+                "computed": child.partial(offset=auto("input.base")),
+                "constant": node(lambda: [1, 2]),
             }
         )
     )
     assert graph(ctx) == {"raw": 4, "computed": 5, "constant": [1, 2]}
     assert calls == ["child"]
-    assert eval_tree(ctx, [R.resolve("input.base"), 9]) == [4, 9]
+    with pytest.raises(TypeError, match="input index 1"):
+        eval_tree(ctx, ["input.base", 9])
 
 
 def test_node_call_uses_live_mutable_parameter_containers() -> None:
@@ -286,10 +284,10 @@ def test_layers_execute_in_declared_order_and_evaluate_parameters() -> None:
 
     ctx = Context()
     ctx.declare(R)
-    ctx.set(R.resolve("names.outer"), "outer")
+    ctx.set("names.outer", "outer")
     result = wrap(
-        trace.partial(name=auto(R.resolve("names.outer"))),
-        trace.partial(name=auto("inner")),
+        trace.partial(name=auto("names.outer")),
+        trace.partial(name="inner"),
         work.partial(value=7),
     )(ctx)
 
@@ -364,14 +362,15 @@ async def test_async_node_layer_and_mixed_evaluation() -> None:
 
     ctx = Context()
     ctx.declare(R)
-    ctx.set_many({R.resolve("input.value"): 3, R.resolve("input.label"): "trace"})
+    ctx.set("input.value", 3)
+    ctx.set("input.label", "trace")
     graph = wrap(
-        async_trace.partial(label=auto(R.resolve("input.label"))),
+        async_trace.partial(label=auto("input.label")),
         parent.partial(
             values=auto(
                 [
-                    sync_child.partial(value=auto(R.resolve("input.value"))),
-                    async_child.partial(value=auto(R.resolve("input.value"))),
+                    sync_child.partial(value=auto("input.value")),
+                    async_child.partial(value=auto("input.value")),
                 ]
             )
         ),
@@ -381,9 +380,7 @@ async def test_async_node_layer_and_mixed_evaluation() -> None:
     assert events[0] == "before:trace"
     assert set(events[1:3]) == {"sync", "async"}
     assert events[-1] == "after"
-    assert await await_result(eval_tree(ctx, {"x": R.resolve("input.value")})) == {
-        "x": 3
-    }
+    assert await await_result(eval_tree(ctx, {"x": "input.value"})) == {"x": 3}
 
 
 async def test_evaluation_promotes_async_node() -> None:
@@ -407,7 +404,7 @@ async def test_evaluator_result_count_is_validated(
 
     ctx = Context()
     ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(
+        lambda: ctx.get("$.eval.handlers").register(
             ctx.scope, {int: evaluate if asynchronous else lambda ctx, values: result}
         )
     )
@@ -419,8 +416,8 @@ async def test_evaluator_result_count_is_validated(
 
 
 def test_auto_nodes_receive_isolated_child_contexts() -> None:
-    inherited = R.resolve("auto.inherited")
-    temporary = R.resolve("auto.temporary")
+    inherited = "auto.inherited"
+    temporary = "auto.temporary"
     seen: list[Context] = []
 
     @node(inject_ctx=True)
@@ -459,7 +456,7 @@ def test_auto_nodes_receive_isolated_child_contexts() -> None:
 
 
 def test_auto_realizes_each_original_leaf_only_once() -> None:
-    dynamic = R.resolve("auto.dynamic")
+    dynamic = "auto.dynamic"
     calls = 0
 
     @node(inject_ctx=True)
@@ -486,7 +483,7 @@ def test_auto_realizes_each_original_leaf_only_once() -> None:
 
 
 async def test_async_auto_nodes_receive_isolated_child_contexts() -> None:
-    temporary = R.resolve("auto.async_temporary")
+    temporary = "auto.async_temporary"
     started = 0
     both_started = asyncio.Event()
     seen: list[Context] = []
@@ -888,18 +885,18 @@ async def test_cancelled_auto_leaves_cleanup_failure_on_child_context() -> None:
 
 def test_sequential_nodes_share_context() -> None:
     @node(inject_ctx=True)
-    def increment(ctx: Context, /, *, source: Ref[int], target: Ref[int]) -> None:
+    def increment(ctx: Context, /, *, source: str, target: str) -> None:
         ctx.set(target, ctx.get(source, 0) + 1)
 
-    first = increment.partial(source=R.resolve("value"), target=R.resolve("value"))
-    second = increment.partial(source=R.resolve("value"), target=R.resolve("value"))
+    first = increment.partial(source="value", target="value")
+    second = increment.partial(source="value", target="value")
     ctx = Context()
     ctx.declare(R)
     sequential_exec(ctx, [first, second])
-    assert ctx.get(R.resolve("value")) == 2
+    assert ctx.get("value") == 2
 
     sequential.partial(nodes=[first, second])(ctx)
-    assert ctx.get(R.resolve("value")) == 4
+    assert ctx.get("value") == 4
 
 
 async def test_async_sequential_accepts_sync_and_async_nodes() -> None:
@@ -910,17 +907,17 @@ async def test_async_sequential_accepts_sync_and_async_nodes() -> None:
     def sync_step(ctx: Context, /) -> None:
         nonlocal sync_thread
         sync_thread = threading.get_ident()
-        ctx.set(R.resolve("sync"), True)
+        ctx.set("sync", True)
 
     @node(inject_ctx=True)
     async def async_step(ctx: Context, /) -> None:
-        ctx.set(R.resolve("async_value"), True)
+        ctx.set("async_value", True)
 
     ctx = Context()
     ctx.declare(R)
     nodes = [sync_step.partial(), async_step.partial()]
     await await_result(sequential_exec(ctx, nodes))
-    assert ctx.get(R.resolve("sync")) and ctx.get(R.resolve("async_value"))
+    assert ctx.get("sync") and ctx.get("async_value")
     assert sync_thread == owner_thread
     await await_result(sequential.partial(nodes=nodes)(ctx))
 
@@ -1026,28 +1023,15 @@ def test_node_and_layer_trees_support_traversal_without_reconstruction() -> None
         return nested
 
     ctx = Context()
-    rules = ctx.get(INSPECTION_TREE_RULES_REF).resolve(ctx.scope)
+    rules = ctx.get("$.inspection.tree_rules").resolve(ctx.scope)
     child_node = child.partial(value=1)
     trace_layer = trace.partial()
     graph = wrap(trace_layer, parent.partial(nested=auto(child_node)))
-    assert flatten(child.partial(), rules=rules)[0] == [child_node.func, True, None]
+    # The inspection rules describe scalars as zero-child containers.
+    assert flatten(child.partial(), rules=rules)[0] == [child_node.func]
     for value, expected_leaves in (
-        (
-            graph,
-            [
-                graph.func,
-                parent.func,
-                child_node.func,
-                1,
-                True,
-                None,
-                True,
-                None,
-                True,
-                None,
-            ],
-        ),
-        (trace_layer, [trace_layer.func, True, None]),
+        (graph, [graph.func, parent.func, child_node.func]),
+        (trace_layer, [trace_layer.func]),
     ):
         leaves, definition = flatten(value, rules=rules)
         assert leaves == expected_leaves

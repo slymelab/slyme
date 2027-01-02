@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -20,14 +21,7 @@ from typing import (
     overload,
 )
 
-from slyme.context import (
-    DATA_TREE_REF,
-    Context,
-    ContextKey,
-    ContextPathError,
-    Metadata,
-    RefLeafConfig,
-)
+from slyme.context import Context, ContextPathError, LeafConfig, Metadata
 from slyme.execution import Continuation, continuation
 from slyme.tree import get_element, iter_with_key_path
 
@@ -45,7 +39,7 @@ class Auto(Generic[_S]):
 
 
 def auto(value: _V) -> Auto[_V]:
-    """Mark a value tree for evaluation at invocation."""
+    """Evaluate paths, Nodes and other registered leaves at invocation."""
     return Auto(value)
 
 
@@ -149,57 +143,53 @@ class Node(Generic[_P, _R]):
         )
 
     def _publish_result(self, ctx: Context, result: _R) -> None:
-        rules = ctx.get(DATA_TREE_REF).resolve(ctx.scope)
-        updates = [
-            (destination, get_element(result, path))
-            for path, destination in iter_with_key_path(self.result_to, rules=rules)
-        ]
-        entries = ctx.resolve_entries(
-            (destination for destination, _ in updates), role="leaf"
-        )
-        assignments: dict[ContextKey, Any] = {}
-        registrations: dict[ContextKey, Any] = {}
-        for entry, (_, value) in zip(entries, updates, strict=True):
-            if cast(RefLeafConfig, entry.config).mode == "register":
-                if entry.ref in registrations:
+        rules = ctx.get("$.tree.data.rules").resolve(ctx.scope)
+        assignments: dict[str, Any] = {}
+        registrations: dict[str, Any] = {}
+        for path, destination in iter_with_key_path(self.result_to, rules=rules):
+            value = get_element(result, path)
+            entry = ctx.entry_def(destination, role="leaf")
+            if cast(LeafConfig, entry.config).mode == "register":
+                if destination in registrations:
                     raise ContextPathError(
-                        f"Duplicate registration result path {entry.ref.path!r}."
+                        f"Duplicate registration result path {destination!r}."
                     )
-                registrations[entry.ref] = value
+                registrations[destination] = value
             else:
-                assignments[entry.ref] = value
+                assignments[destination] = value
         if registrations:
-            ctx.register_many(registrations)
-        if assignments:
-            ctx.set_many(assignments)
+            # Roll back only this publication's registrations on conflict.
+            # After success their lifetime belongs to the Context.
+            with ExitStack() as rollback:
+                for destination, value in registrations.items():
+                    rollback.callback(ctx.register(destination, value))
+                rollback.pop_all()
+        for destination, value in assignments.items():
+            ctx.set(destination, value)
 
     @continuation
     def __call__(self, ctx: Context, /, **kwargs: Any) -> Generator[Any, Any, _R]:
-        try:
-            # Keep .func typed while accepting dynamic invocation kwargs.
-            func: Callable[..., _R | Awaitable[_R]] = self.func
-            params = {**self.params, **kwargs}
-            raw: dict[str, Any] = {}
-            deferred: dict[str, Any] = {}
-            for name, value in params.items():
-                if isinstance(value, Auto):
-                    deferred[name] = value.value
-                else:
-                    raw[name] = value
-            if deferred:
-                raw.update((yield eval_tree.flat_call(ctx, deferred)))
-            args = (ctx,) if self.inject_ctx else ()
-            result = yield (
-                func.flat_call(*args, **raw)
-                if isinstance(func, Continuation)
-                else func(*args, **raw)
-            )
-            if self.result_to is not None:
-                self._publish_result(ctx, result)
-            return result
-        except BaseException:
-            # Reserved for runtime trace hooks.
-            raise
+        # Keep .func typed while accepting dynamic invocation kwargs.
+        func: Callable[..., _R | Awaitable[_R]] = self.func
+        params = {**self.params, **kwargs}
+        raw: dict[str, Any] = {}
+        deferred: dict[str, Any] = {}
+        for name, value in params.items():
+            if isinstance(value, Auto):
+                deferred[name] = value.value
+            else:
+                raw[name] = value
+        if deferred:
+            raw.update((yield eval_tree.flat_call(ctx, deferred)))
+        args = (ctx,) if self.inject_ctx else ()
+        result = yield (
+            func.flat_call(*args, **raw)
+            if isinstance(func, Continuation)
+            else func(*args, **raw)
+        )
+        if self.result_to is not None:
+            self._publish_result(ctx, result)
+        return result
 
 
 AnyNode: TypeAlias = Node[..., _R]

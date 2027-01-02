@@ -10,7 +10,7 @@ Slyme (发音为 /slaɪm/) 是一个高度可组合的函数式执行框架。�
 
 - **原生的 Python 开发体验**: Slyme 没有繁重的面向对象的样板代码，也没有陡峭的学习曲线，你只需要掌握 Python 的一些基础概念，包括 Python 函数和一些原生的数据结构（如字典、列表、元组等），以及理解一点核心概念之后便可快速上手。
 - **无限可组合性**: Slyme 的基本执行单元是 [Node](/zh/guide/essentials/node)，它负责执行一个用户自定义的函数。Node 支持**无限组合**，一个 Node 既可以包含其他 Node，也可以被其他 Node 所包含。有趣的是，受到 Tree 的增强，这种包含关系可以直接通过原生的 Python 数据结构来表示，比如列表或字典。无限组合使得 Slyme 能够构建出任意复杂的执行流程，并且 Node 之间可实现完全解耦。
-- **显式生命周期与可见性**：Context 提供单 parent 的生命周期归属，不可变 Scope 则独立提供 分层可见性。`flatten()` 暴露可见的 Ref 到 value 映射，`Compose` 按 Scope 管理有序、可撤销的值。
+- **显式生命周期与可见性**：Context 提供单 parent 的生命周期归属，不可变 Scope 则独立提供 分层可见性。`flatten()` 暴露可见的路径到值映射，`Compose` 按 Scope 管理有序、可撤销的值。
 - **无缝协作**: Slyme 的 Node 设计是高度解耦的，这些 Node 之间通过 Context 进行通信，这使得社区/开发团队可以独立地开发各自的功能、进行单元测试，减少了开发过程中的代码冲突，让开发者专注于逻辑的实现，而不是被深层的系统耦合和琐碎的“胶水代码”所束缚。
 
 ## 核心概念
@@ -19,7 +19,7 @@ Slyme (发音为 /slaɪm/) 是一个高度可组合的函数式执行框架。�
 
 ### Context
 
-[Context](/zh/guide/essentials/context) 拥有运行时数据、子级生命周期与可撤销 effect。[Ref](/zh/guide/essentials/context#ref) 用于标识 `a.b` 等路径；每个 Context 绑定一个决定 分层数据可见性的 [Scope](/zh/guide/essentials/context#scope)。[Compose](/zh/guide/essentials/context#compose) 会组合可见 Scope 上注册的值。
+[Context](/zh/guide/essentials/context) 拥有运行时数据、子级生命周期与可撤销 effect。[路径](/zh/guide/essentials/context#paths) 用于标识 `a.b` 等路径；每个 Context 绑定一个决定 分层数据可见性的 [Scope](/zh/guide/essentials/context#scope)。[Compose](/zh/guide/essentials/context#compose) 会组合可见 Scope 上注册的值。
 
 ### Node
 
@@ -42,4 +42,4 @@ Slyme 在组装与执行期间都使用可直接调用的 Node（详见[生命�
 
 - **调用之间**：用户可以组装或修改 Node 参数与组合结构。
 - **单次调用内**：当前 Node 直接传递静态参数容器，使用传入的 Context 解析动态值并执行；调用内对静态容器的修改会保留在实时 Node 上。
-- **需要隔离时**：调用 `partial(...)` 或重新调用组装函数可获得可独立配置的图；Context `fork()` 创建由当前 Context 管理的生命周期子级，并默认共享 Scope，需要独立数据层时应传入 child Scope。创建新根并声明相应路径后，用 `snapshot.set_many(context.get("app").flatten())` 物化 `app` 等仅含 assign 字段的业务子树，排除 `$` 下的框架注册。已存储的应用对象仍然共享。
+- **需要隔离时**：调用 `partial(...)` 或重新调用组装函数可获得可独立配置的图；Context `fork()` 创建由当前 Context 管理的生命周期子级，并默认共享 Scope，需要独立数据层时应传入 child Scope。创建新根并声明相应路径后，遍历 `context.flatten("app").items()`，逐项调用 `snapshot.set(path, value)` 物化 `app` 等仅含 assign 字段的业务子树，排除 `$` 下的框架注册。已存储的应用对象仍然共享。

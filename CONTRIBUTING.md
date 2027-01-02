@@ -17,6 +17,44 @@ The second command installs both commit-time checks and the pre-push test hook.
 The repository supports Python 3.10 through 3.14; CI exercises the complete
 matrix.
 
+## Python style guide
+
+Follow [PEP 8](https://peps.python.org/pep-0008/) and use Ruff for formatting
+and import order. Choose names, access conventions and module boundaries that
+fit Python. Other Slyme implementations need not mirror this layout.
+
+### Names and visibility
+
+- Use `CapWords` for classes and type aliases, `snake_case` for functions,
+  methods and attributes, and `UPPER_CASE` for constants. Name the concept:
+  `Declaration` describes one entry; `DeclarationTree` is the nested dict
+  accepted by `Context.declare()`.
+- List public exports in `__all__` and explicitly re-export package APIs from
+  `__init__.py`. Prefix implementation types and helpers with one underscore.
+  A test may import an internal type directly without making it public.
+- Choose member names relative to the class. An internal class can expose
+  ordinary operations to its callers (`_ScopedEntry.get`) and keep its own
+  details internal (`_ScopedEntry._data`). A public class can have internal
+  operations: users read `EntryDef.metadata`, while `_Store` calls
+  `EntryDef._declare()` and `EntryDef._undeclare()` to manage ownership.
+- A leading underscore signals intent, not enforced access control. Reserve
+  double leading underscores for avoiding name collisions in subclasses.
+
+### Organization
+
+- Keep stateless factories with the types they construct. For example,
+  `leaf()` and `container()` build declarations without a running Context.
+- Introduce related types together and put base classes before their
+  implementations. Keep type aliases and helpers near the code they describe.
+- Start a class with its state and initialization, then group operations by
+  purpose, followed by implementation helpers. Keep related methods together
+  even when their decorators differ (for example, `entry_def` and `entry_defs`).
+- Keep paired operations adjacent and use a similar method order across
+  implementations of the same interface. Do not add wrappers or dummy methods
+  just to make classes look alike.
+
+### Type annotations
+
 Use `from __future__ import annotations` in every Python module; Ruff enforces
 this convention. Annotations remain unevaluated strings, including on callbacks
 created at runtime. Revisit the import when the minimum Python version reaches

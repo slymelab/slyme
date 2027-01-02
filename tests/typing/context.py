@@ -7,22 +7,22 @@ from typing import Any, Literal
 
 from typing_extensions import assert_type
 
-from slyme.context import Context, Lifecycle, Ref, RefEntry, Schema, Scope, ScopeBinding
+from slyme.context import Context, EntryDef, Lifecycle, Scope, ScopeBinding
 from slyme.context.core import ContextView
+from slyme.context.store import _Store
 
 
-def check_binding_types(ctx: Context, field: Ref[int], scope: Scope) -> None:
+def check_binding_types(ctx: Context, field: str, scope: Scope) -> None:
     assert_type(ctx.binding(field), ScopeBinding | None)
     assert_type(ctx.binding("value", scope), ScopeBinding | None)
 
 
-def check_batch_types(ctx: Context, schema: Schema, field: Ref[int]) -> None:
-    assert_type(ctx.resolve_entries([field]), tuple[RefEntry[int], ...])
-    assert_type(schema.resolve_entries([field]), tuple[RefEntry[int], ...])
-    assert_type(ctx.resolve_entries(["untyped"]), tuple[RefEntry[Any], ...])
-    assert_type(ctx.set_many({field: 1, "another": "value"}), None)
-    assert_type(ctx.delete_many([field, "another"]), None)
-    assert_type(ctx.register_many({field: 1}), Callable[[], None])
+def check_path_types(ctx: Context, store: _Store, field: str) -> None:
+    assert_type(ctx.entry_def(field), EntryDef)
+    assert_type(store.entry_def(field), EntryDef)
+    assert_type(ctx.set(field, 1), None)
+    assert_type(ctx.delete(field), None)
+    assert_type(ctx.register(field, 1), Callable[[], None])
 
 
 def check_observation_properties(ctx: Context, lifecycle: Lifecycle, view: ContextView):

@@ -6,7 +6,7 @@ import weakref
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, Schema, ScopeBinding
+from slyme.context import Compose, Context, Identity, ScopeBinding, leaf
 from slyme.context.core import ContextPathError
 from slyme.execution import await_result
 from slyme.utils.exception import BaseExceptionGroup
@@ -203,8 +203,8 @@ async def test_lifo_cleanup_waits_for_child_before_releasing_earlier_resources(
     finish = asyncio.Event()
     failure = ValueError("child cleanup")
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
-    root.set_many({"value": 1})
+    root.declare({"value": leaf()})
+    root.set("value", 1)
     root.effect(lambda: lambda: events.append("first"))
     child = root.fork()
 
@@ -266,17 +266,15 @@ def test_failed_sync_effect_disposal_replays_error_without_repeating_cleanup() -
 
 
 def test_context_owns_bindings_declarations_and_compose_effects() -> None:
-    schema = Schema(
-        {
-            "hooks": Schema.leaf(mode="register"),
-            "stable": Schema.leaf(),
-        }
-    )
+    declaration = {
+        "hooks": leaf(mode="register"),
+        "stable": leaf(),
+    }
     ctx = Context()
-    ctx.declare(schema)
+    ctx.declare(declaration)
     hooks = Compose(factory=ValueLayer, query=collect_values)
     ctx.register("hooks", hooks)
-    remove_plugin = ctx.declare({"plugin": {"value": Schema.leaf()}})
+    remove_plugin = ctx.declare({"plugin": {"value": leaf()}})
     ctx.set("plugin.value", 1)
     first = {"handler": "first", "metadata": {"owner": "test"}}
     ctx.effect(lambda: hooks.register(ctx.scope, first))
@@ -290,15 +288,15 @@ def test_context_owns_bindings_declarations_and_compose_effects() -> None:
     remove_plugin()
     remove_plugin()
     with pytest.raises(KeyError, match="plugin"):
-        schema.resolve("plugin.value")
+        ctx.entry_def("plugin.value")
     ctx.dispose()
     assert hooks.resolve(ctx.scope) == ()
 
 
 def test_compose_effect_keeps_its_target_when_the_context_leaf_is_replaced() -> None:
-    schema = Schema({"hooks": Schema.leaf()})
+    declaration = {"hooks": leaf()}
     ctx = Context()
-    ctx.declare(schema)
+    ctx.declare(declaration)
     hooks = Compose(factory=ValueLayer, query=collect_values)
     ctx.set("hooks", hooks)
     other = ctx.scope.fork()
@@ -320,9 +318,9 @@ def test_scope_data_survives_until_its_last_context_viewer_is_disposed() -> None
     class Payload:
         pass
 
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     root = Context()
-    root.declare(schema)
+    root.declare(declaration)
     shared_scope = root.scope.fork()
     writer = root.fork(scope=shared_scope)
     reader = root.fork(scope=shared_scope)
@@ -365,7 +363,7 @@ def test_scope_viewer_sets_clear_after_the_last_context_leaves() -> None:
 
 def test_reused_scope_does_not_restore_data_or_repeat_old_context_disposal() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     scope = root.scope.fork()
     first = root.fork(scope=scope)
     viewers = root._store._scope_usages
@@ -416,13 +414,13 @@ def test_context_disposal_cleans_scope_indexes_and_binding_data() -> None:
         pass
 
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     child = root.fork(scope=root.scope.fork())
     payload = Payload()
     payload_ref = weakref.ref(payload)
     child.set("value", payload)
     del payload
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     identity_scopes = next(iter(binding._data.values())).scopes
     viewers = root._store._scope_usages
     assert viewers is not None
@@ -433,30 +431,31 @@ def test_context_disposal_cleans_scope_indexes_and_binding_data() -> None:
     assert not scope_viewers
     assert not identity_scopes
     assert viewers[child.scope].viewers is scope_viewers
-    assert viewers[child.scope].entries == {root.resolve_entry("value")}
+    assert viewers[child.scope].paths == {"value"}
     assert viewers[root.scope].viewers == {root}
     assert not binding._data
     gc.collect()
     assert payload_ref() is None
     root.dispose()
-    assert not root._store._data
+    assert not root._store._entries
 
 
-def test_binding_scope_release_is_idempotent() -> None:
+def test_repeated_disposal_releases_scope_until_its_next_acquisition() -> None:
     shared_identity = Identity("shared", blocked=True)
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     child = root.derive(
         bindings={"value": ScopeBinding((shared_identity,), blocked=False)}
     )
     child.set("value", "old")
-    binding = root._store._data[root.resolve_entry("value")]
-    binding.release_scope(child.scope)
-    binding.release_scope(child.scope)
+    binding = root._store._entry("value")
+    child.dispose()
+    child.dispose()
     assert not binding._data
-    child.set("value", "new")
+    restored = root.fork(scope=child.scope)
     assert binding._data[shared_identity].scopes == {child.scope}
-    assert child.get("value") == "new"
+    restored.set("value", "new")
+    assert restored.get("value") == "new"
     root.dispose()
 
 
@@ -464,15 +463,13 @@ def test_scope_release_only_notifies_bindings_used_by_that_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = Context()
-    root.declare(Schema({"first": Schema.leaf(), "second": Schema.leaf()}))
+    root.declare({"first": leaf(), "second": leaf()})
     parent_scope = root.scope.fork()
     child_scope = parent_scope.fork()
     child = root.fork(scope=child_scope)
     child.set("first", "child")
     child.set("second", "child")
-    bindings = tuple(
-        root._store._data[root.resolve_entry(path)] for path in ("first", "second")
-    )
+    bindings = tuple(root._store._entry(path) for path in ("first", "second"))
     calls = []
     original = type(bindings[0]).release_scope
 
@@ -496,17 +493,17 @@ async def test_scope_cleanup_failure_finishes_other_bindings_and_scopes(
     effect_failure: bool,
 ) -> None:
     root = Context()
-    root.declare(Schema({"first": Schema.leaf(), "second": Schema.leaf()}))
+    root.declare({"first": leaf(), "second": leaf()})
     initial_effects = tuple(root._lifecycle._effects)
     parent_scope = root.scope.fork()
     parent = root.fork(scope=parent_scope)
-    parent.set_many({"first": "parent", "second": "parent"})
+    parent.set("first", "parent")
+    parent.set("second", "parent")
     child = root.fork(scope=parent_scope.fork())
-    child.set_many({"first": "child", "second": "child"})
+    child.set("first", "child")
+    child.set("second", "child")
     parent.dispose()
-    bindings = tuple(
-        root._store._data[root.resolve_entry(path)] for path in ("first", "second")
-    )
+    bindings = tuple(root._store._entry(path) for path in ("first", "second"))
     original = type(bindings[0]).release_scope
     failures = [ValueError("first scope failed"), ValueError("parent scope failed")]
     calls = []
@@ -558,21 +555,21 @@ async def test_scope_cleanup_failure_finishes_other_bindings_and_scopes(
     assert root._store._scope_usages[root.scope].viewers == {root}
     for scope in (child.scope, parent_scope):
         assert not root._store._scope_usages[scope].viewers
-        assert root._store._scope_usages[scope].entries == {
-            root.resolve_entry("first"),
-            root.resolve_entry("second"),
+        assert root._store._scope_usages[scope].paths == {
+            "first",
+            "second",
         }
     for binding in bindings:
         assert not binding._data
     with pytest.raises(RuntimeError, match="disposed"):
         child.get("first")
     root.dispose()
-    assert not root._store._data
+    assert not root._store._entries
 
 
 def test_failed_binding_restore_rolls_back_new_scope_usage(monkeypatch) -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     initial_effects = tuple(root._lifecycle._effects)
     identity = Identity(blocked=True)
     previous = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
@@ -580,16 +577,15 @@ def test_failed_binding_restore_rolls_back_new_scope_usage(monkeypatch) -> None:
     previous.dispose()
     writer = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
     writer.set("value", "live")
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     viewers = root._store._scope_usages
     assert viewers is not None
     before = {scope: set(usage.viewers) for scope, usage in viewers.items()}
     original = type(binding).restore_scope
 
     def fail(self, scope):
-        if original(self, scope):
-            raise ValueError("restore failed")
-        return False
+        original(self, scope)
+        raise ValueError("restore failed")
 
     with monkeypatch.context() as patch:
         patch.setattr(type(binding), "restore_scope", fail)
@@ -605,7 +601,7 @@ def test_failed_binding_restore_rolls_back_new_scope_usage(monkeypatch) -> None:
 
 def test_scope_reuse_after_disposal_restores_bindings_without_old_values() -> None:
     root = Context()
-    root.declare(Schema({"first": Schema.leaf(), "second": Schema.leaf()}))
+    root.declare({"first": leaf(), "second": leaf()})
     scope = root.scope.fork()
     writer = root.fork(scope=scope)
 
@@ -614,12 +610,10 @@ def test_scope_reuse_after_disposal_restores_bindings_without_old_values() -> No
 
     payloads = {path: Payload() for path in ("first", "second")}
     references = [weakref.ref(payload) for payload in payloads.values()]
-    writer.set_many(payloads)
+    for path in payloads:
+        writer.set(path, payloads[path])
     del payloads
-    bindings = {
-        path: root._store._data[root.resolve_entry(path)]
-        for path in ("first", "second")
-    }
+    bindings = {path: root._store._entry(path) for path in ("first", "second")}
     identities = {
         path: binding._scope_bindings[scope].identities[0]
         for path, binding in bindings.items()
@@ -635,11 +629,12 @@ def test_scope_reuse_after_disposal_restores_bindings_without_old_values() -> No
         assert not reader.exists(path)
         assert binding._scope_bindings[scope].identities[0] is identities[path]
         assert binding.scopes == (scope,)
-    assert root._store._scope_usages[scope].entries == {
-        root.resolve_entry("first"),
-        root.resolve_entry("second"),
+    assert root._store._scope_usages[scope].paths == {
+        "first",
+        "second",
     }
-    reader.set_many({"first": "new first", "second": "new second"})
+    reader.set("first", "new first")
+    reader.set("second", "new second")
     writer.dispose()
     assert reader.get("first") == "new first"
     assert reader.get("second") == "new second"
@@ -651,7 +646,7 @@ def test_scope_reuse_after_disposal_restores_bindings_without_old_values() -> No
 
 def test_reacquiring_a_released_mro_restores_each_scopes_binding_index() -> None:
     root = Context()
-    root.declare({"parent_value": Schema.leaf(), "child_value": Schema.leaf()})
+    root.declare({"parent_value": leaf(), "child_value": leaf()})
     parent_scope = root.scope.fork()
     parent = root.fork(scope=parent_scope)
     child_scope = parent_scope.fork()
@@ -674,12 +669,8 @@ def test_reacquiring_a_released_mro_restores_each_scopes_binding_index() -> None
     reader = root.fork(scope=child_scope)
     assert not reader.exists("parent_value")
     assert not reader.exists("child_value")
-    assert root._store._scope_usages[parent_scope].entries == {
-        root.resolve_entry("parent_value")
-    }
-    assert root._store._scope_usages[child_scope].entries == {
-        root.resolve_entry("child_value")
-    }
+    assert root._store._scope_usages[parent_scope].paths == {"parent_value"}
+    assert root._store._scope_usages[child_scope].paths == {"child_value"}
     for scope in (parent_scope, child_scope):
         assert root._store._scope_usages[scope].viewers == {reader}
     new_parent = root.fork(scope=parent_scope)
@@ -692,14 +683,14 @@ def test_reacquiring_a_released_mro_restores_each_scopes_binding_index() -> None
     assert not root._store._scope_usages[parent_scope].viewers
     assert not root._store._scope_usages[child_scope].viewers
     for path in ("parent_value", "child_value"):
-        assert not root._store._data[root.resolve_entry(path)]._data
+        assert not root._store._entry(path)._data
     root.dispose()
 
 
 def test_released_scope_reuses_identity_with_new_data() -> None:
     shared_identity = Identity("shared", blocked=True)
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     writer = root.derive(
         bindings={"value": ScopeBinding((shared_identity,), blocked=False)}
     )
@@ -712,7 +703,7 @@ def test_released_scope_reuses_identity_with_new_data() -> None:
     payload_ref = weakref.ref(payload)
     writer.set("value", payload)
     del payload
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     old_scopes = binding._data[shared_identity].scopes
     writer.dispose()
     gc.collect()
@@ -737,10 +728,10 @@ def test_scope_restoration_failure_uses_context_disposal(
     cleanup_fails: bool,
 ) -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     initial_effects = tuple(root._lifecycle._effects)
     root.set("value", "live")
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     previous = root.derive(bindings={"value": ScopeBinding(blocked=True)})
     child_scope = previous.scope
     previous.dispose()
@@ -759,9 +750,8 @@ def test_scope_restoration_failure_uses_context_disposal(
             for parent in tuple(child.scope.lineage())
         )
         constructed.append(child)
-        if original_restore(self, scope):
-            raise acquisition_error
-        return False
+        original_restore(self, scope)
+        raise acquisition_error
 
     def fail_release(self, scope):
         original(self, scope)
@@ -809,9 +799,9 @@ def test_bound_identity_data_survives_until_its_last_viewer_is_disposed() -> Non
     class Payload:
         pass
 
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     root = Context()
-    root.declare(schema)
+    root.declare(declaration)
     identity = Identity(blocked=True)
     writer = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
     reader = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
@@ -833,9 +823,9 @@ def test_bound_identity_data_survives_until_its_last_viewer_is_disposed() -> Non
 
 
 def test_bound_identity_keeps_registration_owned_by_its_context() -> None:
-    schema = Schema({"value": Schema.leaf(mode="register")})
+    declaration = {"value": leaf(mode="register")}
     root = Context()
-    root.declare(schema)
+    root.declare(declaration)
     identity = Identity(blocked=True)
     owner = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
     viewer = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
@@ -850,11 +840,11 @@ def test_bound_identity_keeps_registration_owned_by_its_context() -> None:
 
 def test_identity_index_tracks_isolated_scopes_after_value_deletion() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     identity = Identity(blocked=True)
     writer = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
     viewer = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
 
     scopes = binding._data[identity].scopes
     assert scopes == {writer.scope, viewer.scope}
@@ -878,11 +868,11 @@ def test_identity_index_tracks_isolated_scopes_after_value_deletion() -> None:
 
 def test_identity_reuse_starts_new_ownership_without_reviving_old_data() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     identity = Identity(blocked=True)
     first = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
     first.set("value", "old")
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     old = binding._data[identity].scopes
     first.dispose()
     assert not old
@@ -897,25 +887,25 @@ def test_identity_reuse_starts_new_ownership_without_reviving_old_data() -> None
     assert not binding._data
 
 
-def test_schema_disposal_releases_payload_without_mutating_detached_scope_set() -> None:
+def test_declaration_disposal_releases_payload_without_mutating_detached_scope_set() -> (
+    None
+):
     class Payload:
         pass
 
     root = Context()
-    remove_schema = root.declare({"value": Schema.leaf(mode="register")})
+    remove_declaration = root.declare({"value": leaf(mode="register")})
     payload = Payload()
     payload_ref = weakref.ref(payload)
     root.register("value", payload)
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     binding_ref = weakref.ref(binding)
     scopes = next(iter(binding._data.values())).scopes
     del binding, payload
 
-    remove_schema()
+    remove_declaration()
     gc.collect()
-    assert set(root._store._data) == {
-        root.resolve_entry(ref.path) for ref in root.get("$").flatten()
-    }
+    assert "value" not in root._store._entries
     assert binding_ref() is not None
     assert not binding_ref()._data
     assert payload_ref() is None
@@ -932,13 +922,13 @@ def test_reused_scope_protects_identity_without_reading_or_binding_again(
     reader_first: bool,
 ) -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     identity = Identity(blocked=True)
     previous = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
     saved_scope = previous.scope
     previous.set("value", "old")
     previous.dispose()
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     assert not binding._data
 
     reader_scope = saved_scope.fork() if descendant else saved_scope
@@ -959,13 +949,13 @@ def test_reused_scope_protects_identity_without_reading_or_binding_again(
 
 def test_identity_import_retains_data_without_retaining_provider_scope() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     identity = Identity()
     writer = root.derive(bindings={"value": identity})
     reader = root.derive(bindings={"value": ScopeBinding((Identity(), identity))})
     writer.set("value", "shared")
     scope_ref = weakref.ref(writer.scope)
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     writer.dispose()
     del writer
     gc.collect()
@@ -981,11 +971,11 @@ def test_scope_release_does_not_scan_other_identity_bindings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     sessions = [root.fork(scope=root.scope.fork()) for _ in range(1000)]
     for number, session in enumerate(sessions):
         session.set("value", number)
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     scope_refs = [weakref.ref(session.scope) for session in sessions]
     assert len(binding._data) == 1000
 
@@ -1009,10 +999,10 @@ def test_scope_release_does_not_scan_other_identity_bindings(
 
 
 def test_isolated_contexts_can_share_one_private_identity() -> None:
-    schema = Schema({"service": Schema.leaf()})
+    declaration = {"service": leaf()}
     root = Context()
-    root.declare(schema)
-    root.set_many({"service": "root"})
+    root.declare(declaration)
+    root.set("service", "root")
     identity = Identity(blocked=True)
     left = root.derive(bindings={"service": ScopeBinding((identity,), blocked=False)})
     right = root.derive(bindings={"service": ScopeBinding((identity,), blocked=False)})
@@ -1033,14 +1023,12 @@ def test_isolated_contexts_can_share_one_private_identity() -> None:
 
 
 def test_shared_scope_distinguishes_assignment_and_registration_ownership() -> None:
-    schema = Schema(
-        {
-            "set_value": Schema.leaf(),
-            "registered_value": Schema.leaf(mode="register"),
-        }
-    )
+    declaration = {
+        "set_value": leaf(),
+        "registered_value": leaf(mode="register"),
+    }
     root = Context()
-    root.declare(schema)
+    root.declare(declaration)
     shared_scope = root.scope.fork()
     owner = root.fork(scope=shared_scope)
     viewer = root.fork(scope=shared_scope)
@@ -1063,9 +1051,9 @@ def test_shared_scope_distinguishes_assignment_and_registration_ownership() -> N
 
 
 def test_descendant_scope_keeps_ancestor_data_visible() -> None:
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     root = Context()
-    root.declare(schema)
+    root.declare(declaration)
     ancestor_scope = root.scope.fork()
     owner = root.fork(scope=ancestor_scope)
     viewer = root.fork(scope=ancestor_scope.fork())
@@ -1078,11 +1066,11 @@ def test_descendant_scope_keeps_ancestor_data_visible() -> None:
 
 
 def test_same_scope_does_not_share_independent_context_data_roots() -> None:
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     left = Context()
-    left.declare(schema)
+    left.declare(declaration)
     right = Context(scope=left.scope)
-    right.declare(schema)
+    right.declare(declaration)
     left.set("value", 1)
 
     assert not right.exists("value")
@@ -1103,23 +1091,41 @@ def test_parent_strongly_owns_undisposed_children() -> None:
     assert child_ref() is None
 
 
+def test_early_registration_disposer_releases_payload_and_ignores_replacement() -> None:
+    class Value:
+        pass
+
+    root = Context()
+    root.declare({"service": leaf(mode="register")})
+    owner = root.fork()
+    value = Value()
+    reference = weakref.ref(value)
+    remove = owner.register("service", value)
+    del value
+    assert reference() is not None
+    remove()
+    assert reference() is None
+    root.register("service", "replacement")
+    remove()
+    owner.dispose()
+    assert root.get("service") == "replacement"
+    root.dispose()
+
+
 def test_disposed_context_rejects_data_and_lifecycle_operations() -> None:
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     ctx = Context()
-    ctx.declare(schema)
-    ctx.set_many({"value": 1})
+    ctx.declare(declaration)
+    ctx.set("value", 1)
     ctx.dispose()
 
     for operation in (
-        lambda: ctx.resolve("value"),
-        lambda: ctx.resolve_entry("value"),
+        lambda: ctx.entry_def("value"),
         lambda: ctx.get("value"),
-        lambda: ctx.resolve_entries([]),
-        lambda: ctx.register_many({}),
+        lambda: ctx.bind("value", None),
+        lambda: ctx.register("value", 1),
         lambda: ctx.set("value", 2),
         lambda: ctx.delete("value"),
-        lambda: ctx.set_many({}),
-        lambda: ctx.delete_many([]),
         lambda: ctx.fork(),
         lambda: ctx.effect(lambda: lambda: None),
     ):
@@ -1128,14 +1134,17 @@ def test_disposed_context_rejects_data_and_lifecycle_operations() -> None:
 
 
 def test_cleanup_can_read_context_but_cannot_start_new_mutation() -> None:
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     ctx = Context()
-    ctx.declare(schema)
-    ctx.set_many({"value": 1})
+    ctx.declare(declaration)
+    ctx.set("value", 1)
     observed: list[int] = []
 
     def cleanup() -> None:
         observed.append(ctx.get("value"))
+        assert ctx.entry_def("value").alive
+        with pytest.raises(RuntimeError, match="being disposed"):
+            ctx.bind("value", None)
         with pytest.raises(RuntimeError, match="being disposed"):
             ctx.set("value", 2)
         with pytest.raises(RuntimeError, match="being disposed"):
@@ -1290,8 +1299,8 @@ def test_parent_disposal_blocks_new_effects_in_active_children() -> None:
 
 def test_dispose_blocks_descendant_mutations_before_first_cleanup() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
-    root.set_many({"value": 1})
+    root.declare({"value": leaf()})
+    root.set("value", 1)
     events: list[str] = []
     root.effect(lambda: lambda: events.append("first"))
     child = root.fork()
@@ -1306,10 +1315,9 @@ def test_dispose_blocks_descendant_mutations_before_first_cleanup() -> None:
         for operation in (
             lambda: ctx.set("value", 2),
             lambda: ctx.delete("value"),
-            lambda: ctx.set_many({"value": 2}),
-            lambda: ctx.delete_many(["value"]),
+            lambda: ctx.bind("value", None),
             lambda: ctx.register("value", 2),
-            lambda: ctx.declare({"other": Schema.leaf()}),
+            lambda: ctx.declare({"other": leaf()}),
             lambda: ctx.effect(lambda: lambda: None),
             lambda: ctx.fork(),
             lambda: Context(parent=ctx),
@@ -1331,8 +1339,8 @@ def test_dispose_blocks_descendant_mutations_before_first_cleanup() -> None:
 
 async def test_dispose_pending_child_can_dispose_while_parent_cleanup_waits() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
-    root.set_many({"value": 1})
+    root.declare({"value": leaf()})
+    root.set("value", 1)
     child = root.fork()
     grandchild = child.fork()
     events: list[str] = []
@@ -1367,8 +1375,8 @@ async def test_dispose_pending_child_can_dispose_while_parent_cleanup_waits() ->
 @pytest.mark.parametrize("fail", [False, True])
 async def test_parent_disposal_preserves_child_cleanup_in_progress(fail: bool) -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
-    root.set_many({"value": 1})
+    root.declare({"value": leaf()})
+    root.set("value", 1)
     child = root.fork()
     grandchild = child.fork()
     started = asyncio.Event()
@@ -1417,7 +1425,7 @@ def test_dispose_does_not_close_contexts_that_only_share_visibility(
     inherit_scope: bool,
 ) -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
+    root.declare({"value": leaf()})
     owner = root.fork(scope=root.scope.fork())
     owner.set("value", 1)
     child = owner.fork()
@@ -1440,8 +1448,8 @@ def test_dispose_does_not_close_contexts_that_only_share_visibility(
 
 async def test_cancelled_dispose_waiter_does_not_reopen_descendants() -> None:
     root = Context()
-    root.declare(Schema({"value": Schema.leaf()}))
-    root.set_many({"value": 1})
+    root.declare({"value": leaf()})
+    root.set("value", 1)
     child = root.fork()
     grandchild = child.fork()
     cleaned: list[str] = []
@@ -1474,10 +1482,10 @@ async def test_cancelled_dispose_waiter_does_not_reopen_descendants() -> None:
 
 
 def test_cleanup_failures_do_not_skip_remaining_cleanup_or_scope_release() -> None:
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     ctx = Context()
-    ctx.declare(schema)
-    ctx.set_many({"value": object()})
+    ctx.declare(declaration)
+    ctx.set("value", object())
     events: list[str] = []
     ctx.effect(lambda: lambda: events.append("first"))
 
@@ -1517,12 +1525,12 @@ def test_failed_sync_context_disposal_replays_error_without_repeating_cleanup() 
     assert calls == 1
 
 
-def test_final_schema_removal_releases_an_owned_registration_payload() -> None:
+def test_final_declaration_removal_releases_an_owned_registration_payload() -> None:
     class Payload:
         pass
 
     ctx = Context()
-    remove_declaration = ctx.declare({"temporary": Schema.leaf(mode="register")})
+    remove_declaration = ctx.declare({"temporary": leaf(mode="register")})
     payload = Payload()
     payload_ref = weakref.ref(payload)
     ctx.register("temporary", payload)
@@ -1533,9 +1541,9 @@ def test_final_schema_removal_releases_an_owned_registration_payload() -> None:
 
     assert payload_ref() is None
     with pytest.raises(KeyError, match="temporary"):
-        ctx.resolve("temporary")
+        ctx.entry_def("temporary")
 
-    remove_redeclaration = ctx.declare({"temporary": Schema.leaf()})
+    remove_redeclaration = ctx.declare({"temporary": leaf()})
     assert not ctx.exists("temporary")
     remove_redeclaration()
     ctx.dispose()

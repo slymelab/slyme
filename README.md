@@ -32,7 +32,7 @@ pip install slyme
 ```python
 from __future__ import annotations
 
-from slyme.context import Context, Ref, Schema, ref
+from slyme.context import Context, leaf
 from slyme.node import auto, node, wrap
 
 
@@ -41,10 +41,10 @@ def greet(name: str, prefix: str = "Hello") -> str:
     return f"{prefix}, {name}"
 
 
-name: Ref[str] = ref("example.name")
+name = "example.name"
 ctx = Context()
 try:
-    ctx.declare({"example": {"name": Schema.leaf()}})
+    ctx.declare({"example": {"name": leaf()}})
     ctx.set(name, "Ada")
     welcome = greet.auto_partial(name=name)
     print(welcome(ctx))  # Hello, Ada
@@ -69,22 +69,23 @@ in `finally` with `await await_result(ctx.dispose())` to await cleanup.
 | A different configuration | `task.partial(**params)`; original task is unchanged |
 | Replace whole configuration fields | `task.replace(params=..., result_to=..., metadata=...)`; omitted fields stay unchanged |
 | Access the original callback | `task.func`; call the Node to include Auto evaluation and result binding |
-| Name a field | `ref("path")`, usually annotated `Ref[T]`; does not declare or read it |
-| Require a declared field now | `ctx.resolve("path")`; does not require a stored value |
-| Declare data | `ctx.declare({"value": Schema.leaf()})` |
-| Read/write/delete data | `ctx.get(field)`, `ctx.set(field, value)`, `ctx.delete(field)`; fields may be strings or Refs |
-| Read a field at invocation | Bind `auto(ref("path"))`; plain Refs remain field handles |
+| Name a field | Use a string path such as `"user.name"` |
+| Inspect declarations | `ctx.entry_def(path)` returns a live read-only `EntryDef`; iterate `for path, entry in ctx.entry_defs.items()` to inspect all declarations |
+| Declare data | `ctx.declare({"value": leaf()})` |
+| Read/write/delete data | `ctx.get(path)`, `ctx.set(path, value)`, `ctx.delete(path)` |
+| Read a container | `ctx.get(path)` returns a live `ContextView` even when empty. `local=True` filters leaf values, not declared containers. |
+| Read a field at invocation | `auto("path")` reads Context; unmarked strings stay literal. All Auto leaves need an evaluator. |
 | Run stages in sequence | `sequential_exec(ctx, stages)` from `slyme.node`; same Context, results discarded |
 | Surround a Node | A `@node(inject_ctx=True)` receives `wrapped` as a keyword; assemble with `wrap(outer, inner, task)` |
-| Publish a result | `task.to(ref("path"))` stores its successful result and returns the same object |
+| Publish a result | `task.to("path")` stores its successful result and returns the same object |
 
 Use callback annotations to retain Node parameter and result types.
 `AnyNode[Result]` intentionally erases the parameter contract; use it for
 heterogeneous collections, not to avoid checking a known signature.
 Bindings and metadata are shallowly read-only. Nested application
 objects retain identity; use fresh invocation-local objects for mutable work.
-Schema declares paths and write modes, not runtime value types. Validate external
-input at the application boundary.
+Declarations specify paths and write modes, not runtime value types. Validate
+external input at the application boundary.
 
 ## Choose boundaries by responsibility
 
@@ -139,9 +140,12 @@ release held work even if an assertion fails.
 - `ctx.fork()` creates an owned child sharing the same visibility Scope;
   `ctx.derive()` also creates a new Scope for local overrides. Dispose children
   in `finally`. Declared fields inherit values unless a visibility barrier stops them.
-- Construction, `fork()` and `derive()` apply `bindings` before facet setup. Use `ctx.bind(bindings)`
-  or `compose.bind(scope, binding)` to replace a route; `None` removes it. A shared
-  Scope sees the change immediately, without moving values or registrations.
+- Construction, `fork()` and `derive()` accept a path-only `bindings` mapping
+  before facet setup. Use `ctx.bind(path, binding)` for one scoped leaf and
+  `compose.bind(ctx.scope, binding)` for a Compose. Pass `None` to unbind.
+  The change is visible immediately on the shared Scope and does not move
+  values or registrations. While a scoped registration is active, its writing
+  Scope must keep the same first Identity but may change fallback Identities and `blocked`.
 - Stop and join application tasks **before** disposing resources they use.
   Context owns effects and child Contexts, not arbitrary running tasks.
 - `auto(child_node)` uses a temporary derived Context and disposes it before

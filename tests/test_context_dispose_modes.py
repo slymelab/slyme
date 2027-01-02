@@ -5,8 +5,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from slyme.context import Context, Schema, Scope
-from slyme.context.default import DATA_TREE_REF
+from slyme.context import Context, Scope, leaf
 from slyme.execution import await_result
 from slyme.utils.exception import BaseExceptionGroup
 
@@ -18,7 +17,7 @@ def test_disposal_mode_is_fixed_and_not_inherited() -> None:
     fork = group.fork()
     derived = group.derive()
     batch = group.derive(dispose_mode="batch")
-    detached = group.fork(scope=Scope(), dispose_mode="batch")
+    detached = group.fork(scope=root.scope.fork(), dispose_mode="batch")
     assert group.dispose_mode == batch.dispose_mode == detached.dispose_mode == "batch"
     assert root.dispose_mode == "sequential"
     assert (
@@ -26,7 +25,7 @@ def test_disposal_mode_is_fixed_and_not_inherited() -> None:
     )
     assert direct.scope is fork.scope is root.scope
     assert derived.scope.parent == batch.scope.parent == root.scope
-    assert detached.scope.parent is None
+    assert detached.scope.parent is root.scope
     assert group._lifecycle.dispose_mode == "batch"
     with pytest.raises(FrozenInstanceError):
         group.dispose_mode = "sequential"
@@ -37,10 +36,10 @@ def test_disposal_mode_is_fixed_and_not_inherited() -> None:
 
 @pytest.mark.parametrize("scope", [None, Scope(), Scope(parent=Scope())])
 def test_root_rejects_batch_disposal_before_initialization(scope, monkeypatch) -> None:
-    def unexpected_schema():
+    def unexpected_declaration():
         pytest.fail("Root mode must be checked before creating shared storage")
 
-    monkeypatch.setattr("slyme.context.core.Schema", unexpected_schema)
+    monkeypatch.setattr("slyme.context.core._Store", unexpected_declaration)
     with pytest.raises(ValueError, match="Root Context requires sequential disposal"):
         Context(
             scope=scope,
@@ -82,7 +81,7 @@ def test_sync_disposal_finishes_inline_in_reverse_registration_order(
     assert events == ["last", "child", "middle", "first"]
     assert not ctx.children
     root.dispose()
-    assert not ctx._schema._stores
+    assert not ctx._store._entries
 
 
 def test_batch_disposal_can_begin_outside_an_event_loop() -> None:
@@ -110,9 +109,9 @@ async def test_batch_children_keep_local_lifo_and_parent_declarations() -> None:
     root = Context()
     events = []
     root.effect(lambda: lambda: events.append("root:release"))
-    root.declare({"shared": Schema.leaf()})
+    root.declare({"shared": leaf()})
     root.set("shared", "data")
-    rules = root.get(DATA_TREE_REF)
+    rules = root.get("$.tree.data.rules")
     plugins = root.fork(dispose_mode="batch")
     started = [asyncio.Event(), asyncio.Event()]
     finish = [asyncio.Event(), asyncio.Event()]
@@ -120,7 +119,7 @@ async def test_batch_children_keep_local_lifo_and_parent_declarations() -> None:
 
     def install(index):
         child = plugins.fork()
-        child.declare({f"plugin{index}": Schema.leaf()})
+        child.declare({f"plugin{index}": leaf()})
         child.set(f"plugin{index}", index)
         child.effect(lambda: lambda: events.append(f"{index}:resource"))
 
@@ -129,7 +128,7 @@ async def test_batch_children_keep_local_lifo_and_parent_declarations() -> None:
             await finish[index].wait()
             assert child.get("shared") == "data"
             assert child.get(f"plugin{index}") == index
-            assert child.get(DATA_TREE_REF) is rules
+            assert child.get("$.tree.data.rules") is rules
             assert rules.resolve(child.scope).handlers
             events.append(f"{index}:worker")
 
@@ -167,7 +166,7 @@ async def test_batch_children_keep_local_lifo_and_parent_declarations() -> None:
         "root:release",
     ]
     assert not root.children and not plugins.children
-    assert not root._schema._stores
+    assert not root._store._entries
 
 
 async def test_batch_cleanup_collects_sync_async_and_cancellation_failures_in_order():

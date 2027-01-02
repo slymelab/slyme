@@ -6,8 +6,8 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, Schema, Scope, ScopeBinding
-from slyme.context.store import _MISSING, _ContextBinding
+from slyme.context import Compose, Context, Identity, Scope, ScopeBinding, leaf
+from slyme.context.store import _MISSING, _ScopedEntry
 from tests.compose_helpers import ValueLayer, collect_values
 
 
@@ -41,7 +41,7 @@ def test_scope_binding_is_a_frozen_comparable_value() -> None:
 @pytest.mark.parametrize("blocked", [False, True])
 def test_binding_policy_survives_payload_cleanup(blocked: bool) -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     identity = Identity()
     config = ScopeBinding((identity,), blocked=blocked)
     child = root.derive(bindings={"value": config})
@@ -51,26 +51,26 @@ def test_binding_policy_survives_payload_cleanup(blocked: bool) -> None:
     child.dispose()
     restored = root.fork(scope=child.scope)
     assert restored.binding("value") is config
-    restored.bind({"value": ScopeBinding(identity, blocked=not blocked)})
+    restored.bind("value", ScopeBinding(identity, blocked=not blocked))
     assert restored.binding("value").blocked is not blocked
     root.dispose()
 
 
 def test_implicit_first_write_allows_explicit_rebinding() -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     root.set("value", 1)
     old = root.binding("value").identity
-    root.bind({"value": [Identity(), old]})
+    root.bind("value", [Identity(), old])
     assert root.get("value") == 1
     assert not root.exists("value", local=True)
     root.set("value", 2)
     new = root.binding("value").identity
-    root.bind({"value": [old, new]})
+    root.bind("value", [old, new])
     assert root.get("value") == 1
-    root.bind({"value": new})
+    root.bind("value", new)
     assert root.get("value") == 2
-    root.bind({"value": old})
+    root.bind("value", old)
     assert not root.exists("value")
     root.dispose()
 
@@ -79,10 +79,12 @@ def test_implicit_first_write_allows_explicit_rebinding() -> None:
 def test_empty_binding_stops_lookup_without_any_identity_data(level: str) -> None:
     root = Scope()
     child = root.fork()
-    binding = _ContextBinding()
-    binding.set(root, "parent")
+    binding = _ScopedEntry()
+    binding._write(root, "parent")
     identity = Identity(blocked=level == "identity")
-    binding.bind(child, ScopeBinding((identity,), blocked=level == "scope"))
+    binding.replace_binding(
+        child, None, ScopeBinding((identity,), blocked=level == "scope")
+    )
     binding.release_scope(child)
     assert identity not in binding._data
     assert binding.get(child) is _MISSING
@@ -142,8 +144,8 @@ def test_identity_configuration_is_shared_but_data_is_container_local() -> None:
     identity = Identity(blocked=True)
     scope = Scope()
     left_root, right_root = Context(scope=scope), Context(scope=scope)
-    left_root.declare({"value": Schema.leaf()})
-    right_root.declare({"value": Schema.leaf()})
+    left_root.declare({"value": leaf()})
+    right_root.declare({"value": leaf()})
     left = left_root.derive(
         bindings={"value": ScopeBinding((identity,), blocked=True)},
     )
@@ -171,7 +173,7 @@ def test_fresh_scope_plugin_reload_releases_contributions_and_payloads() -> None
         pass
 
     root = Context()
-    root.declare({"service": Schema.leaf(mode="register"), "state": Schema.leaf()})
+    root.declare({"service": leaf(mode="register"), "state": leaf()})
     root.register("service", "default")
     hooks = Compose(factory=ValueLayer, query=collect_values)
     closed: list[int] = []
@@ -182,7 +184,7 @@ def test_fresh_scope_plugin_reload_releases_contributions_and_payloads() -> None
         payload_ref = weakref.ref(payload)
         plugin.set("state", payload)
         plugin.register("service", payload)
-        plugin.declare({"temporary": Schema.leaf()})
+        plugin.declare({"temporary": leaf()})
         plugin.set("temporary", payload)
         plugin.effect(
             lambda ctx=plugin, value=payload: hooks.register(ctx.scope, value)
@@ -193,7 +195,7 @@ def test_fresh_scope_plugin_reload_releases_contributions_and_payloads() -> None
         assert root.get("service") == "default"
         assert not root.exists("state")
         assert not tuple(hooks.layers())
-        assert "temporary" not in {entry.ref.path for entry in root.entries}
+        assert "temporary" not in root.entry_defs
         del plugin, payload
         gc.collect()
         assert scope_ref() is None
@@ -204,7 +206,7 @@ def test_fresh_scope_plugin_reload_releases_contributions_and_payloads() -> None
 
 def test_shared_identity_retains_assignments_but_not_owned_registrations() -> None:
     root = Context()
-    root.declare({"state": Schema.leaf(), "service": Schema.leaf(mode="register")})
+    root.declare({"state": leaf(), "service": leaf(mode="register")})
     identity = Identity()
     plugin = root.derive(
         bindings={

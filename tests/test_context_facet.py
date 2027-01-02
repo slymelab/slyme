@@ -8,8 +8,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from slyme.context import Compose, Context, Identity, Schema, ScopeBinding
-from slyme.context.default import DATA_TREE_REF
+from slyme.context import Compose, Context, Identity, ScopeBinding, leaf
 from slyme.execution import await_result
 from tests.compose_helpers import ValueLayer, collect_values
 
@@ -34,7 +33,7 @@ def test_factory_receives_initialized_context_once(creation) -> None:
 
     def create(ctx: Context[Plugin]) -> Plugin:
         calls.append(ctx)
-        assert ctx.get(DATA_TREE_REF)
+        assert ctx.get("$.tree.data.rules")
         if creation == "root":
             assert ctx.parent is None
             assert ctx.root is ctx
@@ -83,15 +82,18 @@ def test_factory_preserves_its_returned_value(value) -> None:
     ctx.dispose()
 
 
-def test_derive_installs_all_bindings_before_creating_facet() -> None:
+def test_fork_uses_path_bindings_and_prebound_compose_before_creating_facet() -> None:
     root = Context()
-    root.declare({name: Schema.leaf() for name in ("shared", "hidden", "inherited")})
-    root.set_many({"shared": "root", "hidden": "root", "inherited": "root"})
+    root.declare({name: leaf() for name in ("shared", "hidden", "inherited")})
+    root.set("shared", "root")
+    root.set("hidden", "root")
+    root.set("inherited", "root")
     values = Compose(factory=ValueLayer, query=collect_values)
     root.effect(lambda: values.register(root.scope, "root"))
     shared = Identity()
     composed = Identity(blocked=True)
-    peer = root.derive(bindings={"shared": shared, values: composed})
+    peer = root.derive(bindings={"shared": shared})
+    values.bind(peer.scope, composed)
     peer.set("shared", "peer")
     peer.effect(lambda: values.register(peer.scope, "peer"))
 
@@ -103,12 +105,11 @@ def test_derive_installs_all_bindings_before_creating_facet() -> None:
             "values": values.resolve(ctx.scope),
         }
 
-    child = root.derive(
-        bindings={
-            "shared": shared,
-            "hidden": ScopeBinding(blocked=True),
-            values: composed,
-        },
+    scope = root.scope.fork()
+    values.bind(scope, composed)
+    child = root.fork(
+        scope=scope,
+        bindings={"shared": shared, "hidden": ScopeBinding(blocked=True)},
         facet_factory=create,
     )
     assert child.facet == {
@@ -120,12 +121,13 @@ def test_derive_installs_all_bindings_before_creating_facet() -> None:
     root.dispose()
 
 
-def test_derive_factory_failure_releases_bindings_without_affecting_peers() -> None:
+def test_fork_factory_failure_releases_bindings_without_affecting_peers() -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     values = Compose(factory=ValueLayer, query=collect_values)
     shared, local = Identity(), Identity()
-    peer = root.derive(bindings={"value": shared, values: shared})
+    peer = root.derive(bindings={"value": shared})
+    values.bind(peer.scope, shared)
     peer.set("value", "shared")
     peer.effect(lambda: values.register(peer.scope, "shared"))
     failure = ValueError("facet construction failed")
@@ -140,9 +142,12 @@ def test_derive_factory_failure_releases_bindings_without_affecting_peers() -> N
         child.effect(lambda: lambda: cleanup.append(child.get("value")))
         raise failure
 
+    scope = root.scope.fork()
+    values.bind(scope, (local, shared))
     with pytest.raises(ValueError) as caught:
-        root.derive(
-            bindings={"value": (local, shared), values: (local, shared)},
+        root.fork(
+            scope=scope,
+            bindings={"value": (local, shared)},
             facet_factory=fail,
         )
     assert caught.value is failure
@@ -150,7 +155,7 @@ def test_derive_factory_failure_releases_bindings_without_affecting_peers() -> N
     assert root.children == children
     assert peer.get("value") == "shared"
     assert values.resolve(peer.scope) == ("shared",)
-    assert local not in root._store._data[root.resolve_entry("value")]._data
+    assert local not in root._store._entry("value")._data
     assert local not in values._buckets
     root.dispose()
 
@@ -177,9 +182,12 @@ def test_factory_failure_disposes_context_and_synchronous_effects(creation) -> N
     assert not ctx._lifecycle._effects
     assert not parent.children
     assert tuple(parent._lifecycle._effects) == baseline
-    assert not ctx._store._scope_usages[ctx.scope].viewers.difference({parent})
+    assert all(
+        not usage.viewers.difference({parent})
+        for usage in ctx._store._scope_usages.values()
+    )
     with pytest.raises(RuntimeError, match="disposed"):
-        ctx.get(DATA_TREE_REF)
+        ctx.get("$.tree.data.rules")
     ctx.dispose()
     assert cleanup == contexts
     parent.dispose()

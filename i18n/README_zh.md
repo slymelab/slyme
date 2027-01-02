@@ -22,7 +22,7 @@ Slyme（发音为 /slaɪm/）是一个高度可组合的函数式执行框架。
 
 无论是构建复杂的 LLM 流水线、执行 DAG，还是创建通用的数据处理流程，Slyme 都提供了结构化、函数式且深度符合 Python 习惯的基础。
 
-`auto(tree)` 显式标记需要求值的参数绑定，在每次调用时求值已注册叶子并重建 Tree 容器，包括只有普通值的容器。普通叶子和 evaluator 返回值保持原对象 identity；非 Auto 参数直接传递。`eval_tree(ctx, tree)` 提供相同的求值行为。
+`auto(tree)` 与 `eval_tree(ctx, tree)` 使用同一套求值规则。字符串表示路径，Node 表示子计算。所有叶子都必须注册精确类型的求值器，返回值不会再次求值。普通参数保持原样。
 
 Tree handler 和 Auto evaluator 按精确类型匹配，子类需要显式注册。遍历工具位于 `slyme.tree`。
 
@@ -32,12 +32,11 @@ Tree handler 和 Auto evaluator 按精确类型匹配，子类需要显式注册
 导入这两个旧路径会发出 `DeprecationWarning`。
 `slyme.utils.exception` 和 `slyme.utils.warning` 保持不变。
 
-`slyme.inspection.inspect(value, tree_rules=...)` 返回可配置原值保留类型的内存结构与同步观测图，
-支持共享对象、循环引用和自定义 Tree rules，不执行 Node 函数体。
-`slyme.context.inspection` 中的 `resolve_inspection_options(ctx)` 可通过 `**options` 提供分层配置。
+`slyme.inspection.inspect(value, rules=...)` 只展开静态结构，保留共享对象和循环引用。
+用 `ctx.get("$.inspection.tree_rules").resolve(ctx.scope)` 获取规则。自省不会执行 Node、求值 Auto 或读取 Context 中存储的值。
 详见[自省文档](../docs/src/zh/guide/slyme-in-depth/inspection.md)。
 
-推荐 `slyme.node` 的 `node/auto` 和 `slyme.context` 的 `ref` 作为常用函数入口。`Node/Ref` 保留用于类型标注与显式构造，Auto 标记类为内部实现；`Node` 的公开配置只读，通过 `partial/replace` 派生新对象。
+常用入口为 `slyme.node` 的 `node/auto`。`Node` 的公开配置只读，通过 `partial/replace` 派生新对象。
 
 Node 对象只保存传入的关键字绑定。函数原生默认值在实际调用时生效；`node(ctx, **kwargs)` 在 Auto 求值前为本次调用覆盖已保存的绑定。使用 `get` 或只读 `params` 读取绑定，通过 `partial(**params)` 派生新的 Node。
 
@@ -54,7 +53,7 @@ pip install slyme
 ## 快速开始
 
 `@node` 默认适配不接收 Context 的原生函数；需要 Context 时显式使用 `@node(inject_ctx=True)`。
-Node 始终通过 `task(ctx, **params)` 调用。`.to(ref_or_tree)` 可选择将成功结果写入 Context，
+Node 始终通过 `task(ctx, **params)` 调用。`.to(path_or_tree)` 可选择将成功结果写入 Context，
 并返回原始结果；条件写入和中间状态仍使用显式 Context 操作。
 
 以下示例使用 `@node`、高阶 Node 和组装图的普通函数构建简单的执行流水线：
@@ -62,23 +61,21 @@ Node 始终通过 `task(ctx, **params)` 调用。`.to(ref_or_tree)` 可选择将
 ```python
 from time import time
 from collections.abc import Callable
-from slyme.context import Context, Ref, Schema
+from slyme.context import Context, leaf
 from slyme.node import node, AnyNode, auto, wrap
 
 
-R = Schema(
-    {
-        "input": {
-            "articles": Schema.leaf(),
-        },
-        "output": {"responses": Schema.leaf()},
-    }
-)
+R = {
+    "input": {
+        "articles": leaf(),
+    },
+    "output": {"responses": leaf()},
+}
 
 
 # 1. 定义执行节点
 @node(inject_ctx=True)
-def llm_api(ctx: Context, /, *, prompts: list[str], responses: Ref[list[str]]):
+def llm_api(ctx: Context, /, *, prompts: list[str], responses: str):
     responses_ = [f"Response to the prompt: {prompt}" for prompt in prompts]
     ctx.set(responses, responses_)
 
@@ -107,10 +104,8 @@ def build_pipeline() -> AnyNode[None]:
     return wrap(
         timing.partial(prefix="LLM API Call"),
         llm_api.partial(
-            responses=R.resolve("output.responses"),
-            prompts=auto(
-                format_prompts.partial(articles=auto(R.resolve("input.articles")))
-            ),
+            responses="output.responses",
+            prompts=auto(format_prompts.partial(articles=auto("input.articles"))),
         ),
     )
 
@@ -119,19 +114,18 @@ def build_pipeline() -> AnyNode[None]:
 if __name__ == "__main__":
     ctx = Context()
     ctx.declare(R)
-    ctx.set_many(
-        {
-            "input.articles": [
-                {"title": "Article 1", "content": "Content 1"},
-                {"title": "Article 2", "content": "Content 2"},
-            ]
-        }
+    ctx.set(
+        "input.articles",
+        [
+            {"title": "Article 1", "content": "Content 1"},
+            {"title": "Article 2", "content": "Content 2"},
+        ],
     )
     build_pipeline()(ctx)
-    print(ctx.get(R.resolve("output.responses")))
+    print(ctx.get("output.responses"))
 ```
 
-类型化 API 通过类型注解约束参数和回调类型，包括同步／异步回调及 `Literal` 选项；请使用静态类型检查器检查这些调用。Slyme 在运行时检查动态 Schema 声明、结构冲突和生命周期约束。可复用的 Node 图通过普通 Python 函数组装。
+类型化 API 通过类型注解约束参数和回调类型，包括同步／异步回调及 `Literal` 选项；请用静态类型检查器验证这些调用，包括路径和声明的参数类型。Slyme 在运行时检查路径格式、声明位置、结构冲突和生命周期约束。可复用的 Node 图通过普通 Python 函数组装。
 
 执行或清理可能异步时，从 `slyme.execution` 导入 `await_result`，使用 `await await_result(task(ctx))` 和 `await await_result(ctx.dispose())`。需要在同一个函数中组合两种模式时，使用同模块的 `@continuation` 并 yield 这些调用。纯同步应用仍可直接调用 `task(ctx)` 和 `ctx.dispose()`。
 
@@ -145,18 +139,18 @@ Auto 独立管理全部完成后汇总的求值策略，Context 独立管理递�
 
 ## Context 生命周期、Scope 可见性与 Compose
 
-把函数、Node 或服务对象注册到已声明的 register 模式字段，通过类型化 Ref 获取后显式调用。能力相关的声明、注册和清理由所属的子 Context 管理。参见[注册能力](../docs/src/zh/guide/essentials/context.md#capabilities)。
+把函数、Node 或服务对象注册到已声明的 register 模式字段，通过字符串路径 获取后显式调用。能力相关的声明、注册和清理由所属的子 Context 管理。参见[注册能力](../docs/src/zh/guide/essentials/context.md#capabilities)。
 
-使用 `schema.resolve_entry(path)` 查询单个字段，通过 `schema.entries` tuple 枚举 root、container 和 leaf entry。公开的 `RefEntry` 提供 `ref`、`config`、缓存的只读 `metadata` 快照和 `alive`。仅可见 key 或代表对象身份变化时使缓存失效，读取时按需生成新快照，旧快照保持不变。 Metadata 默认按身份兼容，不同对象使用显式 `equals` 判断等价；比较必须纯粹、稳定，满足等价关系。每个 key 使用最早仍有效的原始贡献作为代表，撤销时直接切换，不比较、不 clone。Schema 只声明角色、写入模式和辅助信息；值的静态类型由 `Ref[T]` 表达。`RefLeafConfig` 和 `RefContainerConfig` 只存角色与写入模式，`RefConfig` 是两者的联合类型。`Schema.leaf/container` 返回分别携带 config 与 metadata 的 `RefDeclaration`。这些类型均由 `slyme.context` 导出。
+使用 `ctx.entry_def(path)` 查询单个声明，或使用 `for path, entry in ctx.entry_defs.items()` 遍历全部声明。只读 `EntryDef` 提供 `config`、`metadata` 和 `alive`，不保存路径，也不提供数据读写。`ctx.get(path)` 返回 `Any`，可在接收处标注类型。已声明的容器即使为空也能取得实时的 `ContextView`。`local=True` 只过滤叶子值，不影响容器结构。
 
-`set` 和 `delete` 修改单个本地路径。`set_many` 和 `delete_many` 会在应用修改前校验整个批次；预检失败时 binding 保持不变，实际应用修改时发生的失败不会触发回滚。
+每次调用 `set(path, value)` 或 `delete(path)` 只指定一个路径。连续调用不会自动回滚之前的修改。
 
-`Schema.leaf()` 默认使用 `mode="assign"`，允许 `set()`/`delete()`；声明 `mode="register"` 后，改用 `ctx.register(ref, value)` 及其 disposer 撤销。两种模式互不允许对方的写入操作。删除 container（包括 `ctx.delete("")`）时，任何 `register` 后代都会使操作在修改数据前报错。模式约束的是绑定，而不是所存对象是否可变。
+`leaf()` 默认使用 `mode="assign"`，允许 `set()`/`delete()`；声明 `mode="register"` 后，改用 `ctx.register(path, value)` 及其 disposer 撤销。两种模式互不允许对方的写入操作。删除 container（包括 `ctx.delete("")`）时，任何 `register` 后代都会使操作在修改数据前报错。模式约束的是绑定，而不是所存对象是否可变。分层字段的注册仍然有效时，写入它的 Scope 不得解绑或更换首个 Identity，但可以修改后备 Identity 和 `blocked`。
 
-Context 根持有实时 `Schema` 引用，并拥有应用数据存储与生命周期树。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。`Context.fork()` 创建由当前 Context 管理的子 Context，默认共享当前 Scope；需要继承父级并隔离本地写入时，使用 `ctx.derive()`，等价于 `ctx.fork(scope=ctx.scope.fork())`。`Scope.fork()` 创建单 parent 子级，`Scope(parent=...)` 显式选择父级。每个字段或 Compose 可通过 `ScopeBinding((local, shared, fallback))` 指定有序 Identity 列表：第一项负责写入，读取依次查找列表及父 Scope，同一 Identity 只在首次出现时参与读取。`local=True` 只读取第一项。Identity 的 `blocked=True` 在该项之后停止查找；ScopeBinding 的 `blocked=True` 在列表之后阻断父级回退。构造 Context、调用 `ctx.fork()` 或 `ctx.derive()` 时可传入 `bindings`，在根默认值写入和 facet 创建前生效。`ctx.bind(bindings)` 和 `compose.bind(scope, binding)` 可以覆盖已有绑定；传入 `None` 移除指定绑定。绑定可为 ScopeBinding、Identity 或 Iterable[Identity]。Scope 和 ScopeBinding 对象不可变，但同一 Scope 上的绑定可以替换，不自动迁移已有值和注册。`effect()` 管理同步或异步 setup 和 cleanup，`register()` 与 `declare()` 管理同步注册清理。`dispose()` 在同步完成时返回 `None`，否则返回剩余清理的 awaitable。两种情况统一使用 `await await_result(ctx.dispose())`，其中 `await_result` 从 `slyme.execution` 导入。一棵 Context 树及其可变的 Schema 和 Compose 对象只归属于一个线程；异步执行时也只归属于一个事件循环，框架不会通过线程身份检查主动执行这一约束。worker 线程或进程应只接收普通输入值，并把结果返回 owner 线程后再修改 Context。注册操作会返回可用于提前移除的精确 disposer：
+每个根 Context 独立管理应用数据与生命周期树。每个 Context 最多有一个 parent，并绑定一个不可变 `Scope`。`Context.fork()` 创建由当前 Context 管理的子 Context，默认共享当前 Scope；需要继承父级并隔离本地写入时，使用 `ctx.derive()`，等价于 `ctx.fork(scope=ctx.scope.fork())`。`Scope.fork()` 创建单 parent 子级，`Scope(parent=...)` 显式选择父级。每个字段或 Compose 可通过 `ScopeBinding((local, shared, fallback))` 指定有序 Identity 列表：第一项负责写入，读取依次查找列表及父 Scope，同一 Identity 只在首次出现时参与读取。`local=True` 只读取第一项。Identity 的 `blocked=True` 在该项之后停止查找；ScopeBinding 的 `blocked=True` 在列表之后阻断父级回退。构造 Context、调用 `ctx.fork()` 或 `ctx.derive()` 时可通过 `bindings` 传入以路径为键的映射，在根默认值写入和 facet 创建前生效。用 `ctx.bind(path, binding)` 修改单个分层字段的绑定，用 `compose.bind(ctx.scope, binding)` 修改 Compose 的绑定；传入 `None` 移除指定绑定。绑定可为 ScopeBinding、Identity 或 Iterable[Identity]。Scope 和 ScopeBinding 对象不可变，但同一 Scope 上的绑定可以替换，不自动迁移已有值和注册。`effect()` 管理同步或异步 setup 和 cleanup，`register()` 与 `declare()` 管理同步注册清理。`dispose()` 在同步完成时返回 `None`，否则返回剩余清理的 awaitable。两种情况统一使用 `await await_result(ctx.dispose())`，其中 `await_result` 从 `slyme.execution` 导入。一棵 Context 树及其可变的存储区和 Compose 对象只归属于一个线程；异步执行时也只归属于一个事件循环，框架不会通过线程身份检查主动执行这一约束。worker 线程或进程应只接收普通输入值，并把结果返回 owner 线程后再修改 Context。注册操作会返回可用于提前移除的精确 disposer：
 
 ```python
-from slyme.context import Compose, Context, Schema
+from slyme.context import Compose, Context, leaf
 
 
 class ValueLayer(dict):
@@ -169,18 +163,18 @@ class ValueLayer(dict):
         return dispose
 
 
-R = Schema({"hooks": Schema.leaf(mode="register")})
+R = {"hooks": leaf(mode="register")}
 root = Context()
 root.declare(R)
 hooks = Compose(
     factory=lambda _: ValueLayer(),
     query=lambda layers: tuple(value for layer in layers for value in layer.values()),
 )
-root.register(R.resolve("hooks"), hooks)
+root.register("hooks", hooks)
 agent = root.fork(scope=root.scope.fork(label="agent"))
 
 root.effect(lambda: hooks.register(root.scope, "root"))
-agent.effect(lambda: agent.get(R.resolve("hooks")).register(agent.scope, "agent"))
+agent.effect(lambda: agent.get("hooks").register(agent.scope, "agent"))
 assert hooks.resolve(agent.scope) == ("agent", "root")
 
 agent.dispose()
@@ -190,7 +184,7 @@ root.dispose()
 
 `Compose(*, factory, query=None)` 为每个活跃 Identity 创建一个应用定义的 Layer。`ComposeLayer` 协议只要求同步的 `register(registration, /, *args, **kwargs)` 方法，返回同步 disposer，不要求继承该协议。`factory(init)` 接收 `ComposeLayerInit`，其 `init.identity` 是写入 Identity，registration 携带登记时的 Scope 和 ScopeBinding，业务参数原样转发；由 Compose 保证每个 Layer disposer 至多执行一次，并管理登记记录和空层清理。`resolve(scope, query=None)` 使用默认或本次指定的查询函数；`layers(scope=None, local=False)` 惰性返回 Layer，不传 Scope 时返回全部活跃层。最后一次登记撤销后回收层，与层的计算结果是否为空无关。默认 Tree/Eval 层禁止在相同 Identity 内重复登记 class；覆盖继承的 handler 需要独立层。
 
-Scope viewer、共享的 Context-binding identity 和 Schema 声明直接记录持有关系。内部登记和清理方法负责移除空的持有记录及其数据；Compose 按唯一 token 移除登记，并在最终登记撤销后删除层。只有向调用方提供显式撤销能力的操作才返回 disposer。后续登记可以复用 Scope 或 identity，但不会恢复已清除的数据。
+Scope viewer、共享的 Context-binding identity 和路径声明直接记录持有关系。内部登记和清理方法负责移除空的持有记录及其数据；Compose 按唯一 token 移除登记，并在最终登记撤销后删除层。只有向调用方提供显式撤销能力的操作才返回 disposer。后续登记可以复用 Scope 或 identity，但不会恢复已清除的数据。
 
 释放开始时，会在执行任何 cleanup 前禁止整棵所属 Context 子树的修改。每个 Context 在自身释放完成前仍可读取；子树之外的 Context 即使共享 Scope，也不受影响。
 
@@ -200,7 +194,7 @@ Scope viewer、共享的 Context-binding identity 和 Schema 声明直接记录�
 
 **无限可组合性：** 通过完全解耦构建任意复杂的执行流程。得益于 Tree 增强，节点 containment 关系可以直接通过原生 Python 结构表示。
 
-**显式生命周期与可见性：** Context 提供单 parent 的生命周期归属，Scope 提供独立的 单父继承与按字段导入的可见性。每个 Context 路径、结构角色和写入模式都由共享 Schema 声明；`flatten()` 暴露可见的 Ref 到 value 映射，`Compose` 则沿 Scope 层次管理有序、可撤销的组合值。
+**显式生命周期与可见性：** Context 提供单 parent 的生命周期归属，Scope 提供独立的 单父继承与按字段导入的可见性。每个 Context 路径、结构角色和写入模式都由共享存储区中的声明确定；`flatten()` 暴露可见的路径到值映射，`Compose` 则沿 Scope 层次管理有序、可撤销的组合值。
 
 **无缝协作：** 高度解耦的节点通过显式 Context 路径与 Compose 对象通信。这允许团队独立开发功能并编写单元测试，减少“胶水代码”和深层系统耦合。
 

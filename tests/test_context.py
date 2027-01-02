@@ -12,41 +12,46 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import slyme.context as context_module
+import slyme.context.store as store_module
 from slyme.context import (
     Context,
+    EntryDef,
     Identity,
-    Ref,
-    RefEntry,
-    Schema,
     Scope,
     ScopeBinding,
+    container,
+    leaf,
 )
 from slyme.context.core import ContextPathError
-from slyme.context.schema import Ref as PathRef
-from slyme.context.schema import Schema as PathSchema
+from slyme.context.store import _Store
 from slyme.tree import flatten
 from slyme.tree.common import DATA_RULES
 from slyme.utils.exception import exception_group
 
 
-def test_schema_module_preserves_public_ref_and_context_interoperation() -> None:
-    assert PathRef is Ref
-    assert PathSchema is Schema
-    schema = PathSchema()
-    remove_source = schema.declare({"value": PathSchema.leaf()})
-    ref = schema.resolve("value")
-    assert isinstance(ref, PathRef)
+def test_context_exports_declaration_factories_not_the_runtime_store() -> None:
+    assert leaf is store_module.leaf
+    assert container is store_module.container
+    for module in (context_module, store_module):
+        assert {"leaf", "container"} <= set(module.__all__)
+        assert {"Store", "_Store"}.isdisjoint(module.__all__)
+        assert not hasattr(module, "Store")
+    assert not hasattr(context_module, "_Store")
+
+
+def test_string_paths_and_read_only_definitions() -> None:
     ctx = Context()
-    remove = ctx.declare(schema)
-    ctx.set_many({ref: 1})
-    remove_source()
-    assert ctx.get(ref) == 1
+    remove = ctx.declare({"value": leaf()})
+    path = "value"
+    definition = ctx.entry_def(path)
+    assert isinstance(definition, EntryDef)
+    assert ctx.entry_defs[path] is definition
+    ctx.set(path, 1)
+    assert ctx.get(path) == 1
     remove()
+    assert not definition.alive
     with pytest.raises(ContextPathError):
-        ctx.get(ref)
-    assert set(ctx._store._data) == {
-        ctx.resolve_entry(ref.path) for ref in ctx.get("$").flatten()
-    }
+        ctx.get(path)
     ctx.dispose()
 
 
@@ -54,12 +59,12 @@ def test_registered_functions_remain_data_without_dynamic_attribute_binding() ->
     root = Context()
     root.declare(
         {
-            "value": Schema.leaf(),
-            "$": {"methods": {"read_value": Schema.leaf(mode="register")}},
+            "value": leaf(),
+            "$": {"methods": {"read_value": leaf(mode="register")}},
         }
     )
-    ref = root.resolve("$.methods.read_value")
-    value = root.resolve("value")
+    path = "$.methods.read_value"
+    value = "value"
     root.set(value, 1)
     child = root.derive()
     child.set(value, 2)
@@ -68,392 +73,355 @@ def test_registered_functions_remain_data_without_dynamic_attribute_binding() ->
         return caller.get(value) + offset
 
     try:
-        remove = root.register(ref, read)
-        assert child.get(ref) is read
-        assert child.get(ref)(child, 10) == 12
-        assert root.get(ref)(root, 10) == 11
+        remove = root.register(path, read)
+        assert child.get(path) is read
+        assert child.get(path)(child, 10) == 12
+        assert root.get(path)(root, 10) == 11
         assert not hasattr(child, "read_value")
         assert not hasattr(root, "install")
-        remove_shadow = child.register(ref, lambda caller: caller.get(value) * 5)
-        assert child.get(ref)(child) == 10
+        remove_shadow = child.register(path, lambda caller: caller.get(value) * 5)
+        assert child.get(path)(child) == 10
         remove_shadow()
-        assert child.get(ref) is read
+        assert child.get(path) is read
         remove()
-        assert not child.exists(ref)
+        assert not child.exists(path)
     finally:
         root.dispose()
 
 
-R = Schema(
-    {
-        "a": {
-            "b": {"c": Schema.leaf(), "d": Schema.leaf()},
-            "first": Schema.leaf(),
-            "from_nearest": Schema.leaf(),
-            "from_oldest": Schema.leaf(),
-            "keep": Schema.leaf(),
-            "left": Schema.leaf(),
-            "new": Schema.leaf(),
-            "old": Schema.leaf(),
-            "regular": Schema.leaf(),
-            "root": Schema.leaf(),
-            "second": Schema.leaf(),
-            "temporary": Schema.leaf(),
-        },
-        "absent": Schema.leaf(),
-        "added": Schema.leaf(),
-        "age": Schema.leaf(),
-        "application": {"input": Schema.leaf()},
-        "blocked": {"child": Schema.leaf()},
-        "branch": {
-            "added": Schema.leaf(),
-            "marker": Schema.leaf(),
-            "value": Schema.leaf(),
-        },
-        "c": Schema.leaf(),
-        "changed": Schema.leaf(),
-        "group": {
-            "child": Schema.leaf(),
-            "initial": Schema.leaf(),
-            "later": Schema.leaf(),
-            "local": Schema.leaf(),
-            "parent": Schema.leaf(),
-        },
-        "long": Schema.leaf(),
-        "missing": Schema.leaf(),
-        "name": Schema.leaf(),
-        "nested": {"x": Schema.leaf()},
-        "not_present": Schema.leaf(),
-        "other": Schema.leaf(),
-        "payload": Schema.leaf(),
-        "parent": {"child": Schema.leaf()},
-        "point": {"label": Schema.leaf(), "x": Schema.leaf(), "y": Schema.leaf()},
-        "removed": Schema.leaf(),
-        "same": Schema.leaf(),
-        "runtime": {"value": Schema.leaf()},
-        "service": Schema.leaf(mode="register"),
-        "settings": Schema.leaf(),
-        "short": Schema.leaf(),
-        "user": {"age": Schema.leaf(), "name": Schema.leaf(), "unknown": Schema.leaf()},
-        "value": Schema.leaf(),
-    }
-)
+R = {
+    "a": {
+        "b": {"c": leaf(), "d": leaf()},
+        "first": leaf(),
+        "from_nearest": leaf(),
+        "from_oldest": leaf(),
+        "keep": leaf(),
+        "left": leaf(),
+        "new": leaf(),
+        "old": leaf(),
+        "regular": leaf(),
+        "root": leaf(),
+        "second": leaf(),
+        "temporary": leaf(),
+    },
+    "absent": leaf(),
+    "added": leaf(),
+    "age": leaf(),
+    "application": {"input": leaf()},
+    "blocked": {"child": leaf()},
+    "branch": {
+        "added": leaf(),
+        "marker": leaf(),
+        "value": leaf(),
+    },
+    "c": leaf(),
+    "changed": leaf(),
+    "group": {
+        "child": leaf(),
+        "initial": leaf(),
+        "later": leaf(),
+        "local": leaf(),
+        "parent": leaf(),
+    },
+    "long": leaf(),
+    "missing": leaf(),
+    "name": leaf(),
+    "nested": {"x": leaf()},
+    "not_present": leaf(),
+    "other": leaf(),
+    "payload": leaf(),
+    "parent": {"child": leaf()},
+    "point": {"label": leaf(), "x": leaf(), "y": leaf()},
+    "removed": leaf(),
+    "same": leaf(),
+    "runtime": {"value": leaf()},
+    "service": leaf(mode="register"),
+    "settings": leaf(),
+    "short": leaf(),
+    "user": {"age": leaf(), "name": leaf(), "unknown": leaf()},
+    "value": leaf(),
+}
 
 
-def test_ref_is_a_directly_constructible_path_handle() -> None:
-    schema = Schema({"input": {"value": Schema.leaf()}})
-
-    value = schema.resolve("input.value")
-    equivalent = Schema({"input": {"value": Schema.leaf()}}).resolve("input.value")
-
-    assert value.path == "input.value"
-    assert value.parts == ("input", "value")
-    assert value == equivalent
-    assert hash(value) == hash(equivalent)
-    manual = Ref("input.value")
-    assert manual == value
-
-    assert Ref("").parts == ()
-    with pytest.raises(ValueError, match="Invalid Ref path"):
-        Ref("input..value")
+def test_paths_with_empty_segments_are_rejected() -> None:
+    ctx = Context()
+    with pytest.raises(ValueError, match="Invalid Context path"):
+        ctx.entry_def("input..value")
+    ctx.dispose()
 
 
-def test_schema_resolves_leaf_and_container_refs() -> None:
-    schema = Schema(
+def test_store_entry_looks_up_leaves_and_containers() -> None:
+    store = _Store()
+    store.declare(
         {
             "input": {
-                "": Schema.container(),
-                "articles": Schema.leaf(),
-                "count": Schema.leaf(),
+                "": container(),
+                "articles": leaf(),
+                "count": leaf(),
             },
-            "args": Schema.leaf(),
+            "args": leaf(),
         }
     )
 
-    assert schema.resolve("input").path == "input"
-    assert schema.resolve("input.articles").path == "input.articles"
-    assert schema.resolve("input.count").path == "input.count"
-    assert schema.resolve("args").path == "args"
+    entries = store.entry_defs
+    assert store.entry_def("input", role="container") is entries["input"]
+    for path in ("input.articles", "input.count", "args"):
+        assert store.entry_def(path, role="leaf") is entries[path]
     with pytest.raises(KeyError, match=r"input\.artcles"):
-        schema.resolve("input.artcles")
+        store._entry("input.artcles")
     with pytest.raises(KeyError, match=r"args\.child"):
-        schema.resolve("args.child")
-    assert schema.resolve("") == Ref("")
+        store._entry("args.child")
+    assert store.entry_def("", role="container") is entries[""]
 
 
-def test_schema_snapshots_input_and_has_no_attribute_path_api() -> None:
-    declaration: dict[str, Any] = {"input": {"value": Schema.leaf()}}
-    schema = Schema(declaration=declaration)
-    declaration["late"] = Schema.leaf()
+def test_store_snapshots_input_and_has_no_attribute_path_api() -> None:
+    declaration: dict[str, Any] = {"input": {"value": leaf()}}
+    store = _Store()
+    store.declare(declaration=declaration)
+    declaration["late"] = leaf()
 
-    assert schema.resolve("input.value").path == "input.value"
+    assert store.entry_def("input.value").alive
     with pytest.raises(KeyError, match="late"):
-        schema.resolve("late")
+        store._entry("late")
     with pytest.raises(AttributeError):
-        schema.input  # type: ignore[attr-defined]
-    with pytest.raises(FrozenInstanceError):
-        schema.input = 1  # type: ignore[attr-defined]
-    with pytest.raises(FrozenInstanceError):
-        del schema.input
+        store.input  # type: ignore[attr-defined]
 
 
-def test_schema_declaration_validation() -> None:
+def test_store_declaration_validation() -> None:
     assert not hasattr(context_module, "R")
     assert not hasattr(context_module, "Refs")
-    assert isinstance(Schema(), Schema)
-    assert isinstance(Schema(None), Schema)
-    assert Schema({"": Schema.container()}).resolve("").parts == ()
+    assert _Store().entry_def("", role="container").alive
     with pytest.raises(ValueError, match="without dots"):
-        Schema({"bad.path": Schema.leaf()})
-    with pytest.raises(TypeError, match=r"dict or Schema\.leaf"):
-        Schema({"bad": None})
-    with pytest.raises(TypeError, match=r"dict or Schema\.leaf"):
-        Schema({"bad": ...})
-    with pytest.raises(TypeError, match=r"empty key.*Schema\.container"):
-        Schema({"bad": {"": None}})
-    with pytest.raises(TypeError, match=r"empty key.*Schema\.container"):
-        Schema({"bad": {"": Schema.leaf()}})
-    with pytest.raises(TypeError, match=r"dict or Schema\.leaf"):
-        Schema({"bad": Schema.container()})
-
-    resolved = Schema({"source": Schema.leaf()}).resolve("source")
-    with pytest.raises(TypeError, match=r"dict or Schema\.leaf"):
-        Schema({"copied": resolved})
+        _Store().declare({"bad.path": leaf()})
+    with pytest.raises(TypeError, match=r"empty key.*container\(\)"):
+        _Store().declare({"bad": {"": {}}})
+    with pytest.raises(TypeError, match=r"empty key.*container\(\)"):
+        _Store().declare({"bad": {"": leaf()}})
+    with pytest.raises(TypeError, match=r"dict or leaf\(\)"):
+        _Store().declare({"bad": container()})
 
     cyclic: dict[str, Any] = {}
     cyclic["again"] = cyclic
     with pytest.raises(RecursionError):
-        Schema({"cycle": cyclic})
+        _Store().declare({"cycle": cyclic})
 
-    names = Schema(
+    names = _Store()
+    names.declare(
         {
-            "declare": Schema.leaf(),
-            "from_refs": Schema.leaf(),
-            "class": Schema.leaf(),
-            "_private": Schema.leaf(),
-            "hyphen-name": Schema.leaf(),
+            "declare": leaf(),
+            "from_refs": leaf(),
+            "class": leaf(),
+            "_private": leaf(),
+            "hyphen-name": leaf(),
         }
     )
+    entries = names.entry_defs
     for path in ("declare", "from_refs", "class", "_private", "hyphen-name"):
-        assert names.resolve(path).path == path
+        assert names.entry_def(path) is entries[path]
 
 
-def test_schema_declare_has_independent_disposers_and_rolls_back_conflicts() -> None:
-    base = Schema(
+def test_store_declare_has_independent_disposers_and_rolls_back_conflicts() -> None:
+    base = _Store()
+    base.declare(
         {
             "input": {
-                "": Schema.container(),
-                "a": Schema.leaf(),
+                "": container(),
+                "a": leaf(),
             },
-            "keep": Schema.leaf(),
+            "keep": leaf(),
         }
     )
-    extension = Schema(
-        {
-            "input": {"b": Schema.leaf()},
-            "output": {"result": Schema.leaf()},
-        }
-    )
+    extension = {
+        "input": {"b": leaf()},
+        "output": {"result": leaf()},
+    }
 
     remove_extension = base.declare(extension)
-    assert base.resolve("input").path == "input"
-    assert base.resolve("input.a").path == "input.a"
-    assert base.resolve("input.b").path == "input.b"
-    assert base.resolve("output.result").path == "output.result"
-    assert extension.resolve("input.b").path == "input.b"
+    entries = base.entry_defs
+    for path in ("input", "input.a", "input.b", "output.result"):
+        assert base.entry_def(path) is entries[path]
+
     remove_duplicate = base.declare(extension)
 
     remove_extension()
-    assert base.resolve("input.b").path == "input.b"
-    remove_duplicate()
+    assert base.entry_def("input.b") is entries["input.b"]
     remove_duplicate()
     with pytest.raises(KeyError, match="input"):
-        base.resolve("input.b")
+        base.entry_def("input.b")
     with pytest.raises(KeyError, match="output"):
-        base.resolve("output.result")
-    assert base.resolve("input.a").path == "input.a"
+        base.entry_def("output.result")
+    assert base.entry_def("input.a") is entries["input.a"]
 
-    with pytest.raises(ValueError, match="Conflicting Ref configurations"):
+    with pytest.raises(ValueError, match="Conflicting path configurations"):
         base.declare(
             {
-                "partial": Schema.leaf(),
-                "input": {"a": Schema.leaf(mode="register")},
+                "partial": leaf(),
+                "input": {"a": leaf(mode="register")},
             }
         )
-    assert base.resolve("input.a").path == "input.a"
+    assert base.entry_def("input.a") is entries["input.a"]
     with pytest.raises(KeyError, match="partial"):
-        base.resolve("partial")
+        base.entry_def("partial")
 
-    leaf = Schema({"entry": Schema.leaf()})
-    container = Schema({"entry": {"child": Schema.leaf()}})
-    empty_container = Schema({"entry": {}})
-    assert empty_container.resolve("entry").path == "entry"
-    with pytest.raises(ValueError, match="RefLeafConfig.*RefContainerConfig"):
-        leaf.declare(container)
-    with pytest.raises(ValueError, match="RefLeafConfig.*RefContainerConfig"):
-        leaf.declare(empty_container)
-    with pytest.raises(ValueError, match="RefContainerConfig.*RefLeafConfig"):
-        container.declare(leaf)
-    remove_child = empty_container.declare(container)
-    assert empty_container.resolve("entry.child").path == "entry.child"
+    leaf_store = _Store()
+    leaf_store.declare({"entry": leaf()})
+    container_store = _Store()
+    container_store.declare({"entry": {"child": leaf()}})
+    empty_container = _Store()
+    empty_container.declare({"entry": {}})
+    assert empty_container.entry_def("entry").alive
+    with pytest.raises(ValueError, match="LeafConfig.*ContainerConfig"):
+        leaf_store.declare({"entry": {"child": leaf()}})
+    with pytest.raises(ValueError, match="LeafConfig.*ContainerConfig"):
+        leaf_store.declare({"entry": {}})
+    with pytest.raises(ValueError, match="ContainerConfig.*LeafConfig"):
+        container_store.declare({"entry": leaf()})
+    remove_child = empty_container.declare({"entry": {"child": leaf()}})
+    assert empty_container.entry_def("entry.child").alive
     remove_child()
-    assert empty_container.resolve("entry").path == "entry"
+    assert empty_container.entry_def("entry").alive
     with pytest.raises(KeyError, match="child"):
-        empty_container.resolve("entry.child")
+        empty_container.entry_def("entry.child")
 
-    implicit = Schema({"group": {"left": Schema.leaf()}})
-    explicit = Schema(
-        {
-            "group": {
-                "": Schema.container(),
-                "right": Schema.leaf(),
-            }
+    implicit = _Store()
+    implicit.declare({"group": {"left": leaf()}})
+    explicit = {
+        "group": {
+            "": container(),
+            "right": leaf(),
         }
-    )
+    }
     remove_explicit = implicit.declare(explicit)
-    assert implicit.resolve("group").path == "group"
-    assert implicit.resolve("group.left").path == "group.left"
-    assert implicit.resolve("group.right").path == "group.right"
+    assert implicit.entry_def("group").alive
+    assert implicit.entry_def("group.left").alive
+    assert implicit.entry_def("group.right").alive
     remove_explicit()
     with pytest.raises(KeyError, match="right"):
-        implicit.resolve("group.right")
+        implicit.entry_def("group.right")
 
-    with pytest.raises(ValueError, match="Conflicting Ref configurations"):
-        Schema({"fixed": Schema.leaf(mode="register")}).declare(
-            {"fixed": Schema.leaf()}
-        )
+    with pytest.raises(ValueError, match="Conflicting path configurations"):
+        base.declare({"keep": leaf(mode="register")})
 
 
-def test_schema_declarations_keep_shared_ancestors_until_the_last_owner() -> None:
-    schema = Schema()
-    remove_left = schema.declare({"group": {"left": Schema.leaf()}})
-    remove_right = schema.declare({"group": {"right": Schema.leaf()}})
+def test_store_declarations_keep_shared_ancestors_until_the_last_owner() -> None:
+    store = _Store()
+    remove_left = store.declare({"group": {"left": leaf()}})
+    remove_right = store.declare({"group": {"right": leaf()}})
 
     remove_left()
     with pytest.raises(KeyError, match="left"):
-        schema.resolve("group.left")
-    assert schema.resolve("group.right").path == "group.right"
-    assert schema.resolve("group").path == "group"
+        store._entry("group.left")
+    assert store.entry_def("group.right").alive
+    assert store.entry_def("group").alive
 
     remove_right()
     with pytest.raises(KeyError, match="group"):
-        schema.resolve("group")
+        store._entry("group")
 
 
-def test_schema_path_can_be_redeclared_with_a_new_structure_after_disposal() -> None:
-    schema = Schema()
-    remove_leaf = schema.declare({"entry": Schema.leaf()})
+def test_store_path_can_be_redeclared_with_a_new_structure_after_disposal() -> None:
+    declaration = _Store()
+    remove_leaf = declaration.declare({"entry": leaf()})
     remove_leaf()
 
-    remove_container = schema.declare({"entry": {"child": Schema.leaf()}})
-    assert schema.resolve("entry.child").path == "entry.child"
+    remove_container = declaration.declare({"entry": {"child": leaf()}})
+    assert declaration.entry_def("entry.child").alive
     remove_container()
     with pytest.raises(KeyError, match="entry"):
-        schema.resolve("entry")
+        declaration._entry("entry")
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_schema_claims_release_definitions_in_child_first_order(reverse) -> None:
-    schema = Schema()
-    declaration = {"group": {"value": Schema.leaf()}}
-    first = schema.declare(declaration)
-    parent = schema.resolve_entry("group")._declarations
-    leaf = schema.resolve_entry("group.value")._declarations
-    second = schema.declare(declaration)
-    assert schema.resolve_entry("group")._declarations is parent
-    assert schema.resolve_entry("group.value")._declarations is leaf
-    assert len(parent) == len(leaf) == 2
-    assert parent.keys() == leaf.keys()
+def test_store_claims_release_definitions_in_child_first_order(reverse) -> None:
+    store = _Store()
+    declaration = {"group": {"value": leaf()}}
+    first = store.declare(declaration)
+    parent = store._entry("group").definition._declarations
+    leaf_claims = store._entry("group.value").definition._declarations
+    second = store.declare(declaration)
+    assert store._entry("group").definition._declarations is parent
+    assert store._entry("group.value").definition._declarations is leaf_claims
+    assert len(parent) == len(leaf_claims) == 2
+    assert parent.keys() == leaf_claims.keys()
 
     early, last = (second, first) if reverse else (first, second)
     early()
-    assert len(parent) == len(leaf) == 1
-    assert schema.resolve("group.value").path == "group.value"
+    assert len(parent) == len(leaf_claims) == 1
+    assert store.entry_def("group.value").alive
     last()
-    assert not parent and not leaf
+    assert not parent and not leaf_claims
 
-    remove_new = schema.declare({"group": Schema.leaf()})
-    current = schema.resolve_entry("group")._declarations
-    first()
-    second()
+    remove_new = store.declare({"group": leaf()})
+    current = store._entry("group").definition._declarations
     assert current is not parent
     assert len(current) == 1
-    assert schema.resolve("group").path == "group"
+    assert store.entry_def("group").alive
     remove_new()
 
 
-def test_schema_disposer_retains_schema_and_entries_until_called() -> None:
-    schema = Schema()
-    remove = schema.declare({"group": {"value": Schema.leaf()}})
-    entry_ref = weakref.ref(schema.resolve_entry("group.value"))
-    schema_ref = weakref.ref(schema)
-    del schema
-    gc.collect()
-    assert schema_ref() is not None
-    assert entry_ref() is not None
+def test_released_declaration_disposer_and_definition_do_not_keep_store_alive():
+    ctx = Context()
+    remove = ctx.declare({"value": leaf()})
+    entry = ctx.entry_def("value")
+    store_ref = weakref.ref(ctx._store)
     remove()
+    ctx.dispose()
+    del ctx
     gc.collect()
-    assert schema_ref() is None
-    assert entry_ref() is None
+    assert store_ref() is None
+    assert not entry.alive
     remove()
-
-
-def test_released_schema_disposer_and_retained_entry_do_not_keep_schema_alive():
-    schema = Schema()
-    remove = schema.declare({"value": Schema.leaf()})
-    entry = schema.resolve_entry("value")
-    schema_ref = weakref.ref(schema)
-    del schema
-    gc.collect()
-    assert schema_ref() is not None
-    assert len(entry._declarations) == 1
-    remove()
-    remove()
-    gc.collect()
-    assert schema_ref() is None
-    assert not entry._declarations
 
 
 @pytest.mark.parametrize("failure_path", ["group", "group.value", "group.nested.value"])
-def test_failed_schema_registration_rolls_back_only_its_claims(
+def test_failed_declaration_registration_rolls_back_only_its_claims(
     monkeypatch: pytest.MonkeyPatch, failure_path: str
 ) -> None:
-    schema = Schema({"stable": Schema.leaf()})
-    original = RefEntry._declare
-    stable = schema.resolve_entry("stable")._declarations
+    declaration = _Store()
+    declaration.declare({"stable": leaf()})
+    original = EntryDef._declare
+    stable = declaration._entry("stable").definition._declarations
     original_claims = stable.copy()
-    root = schema.resolve_entry("")
-    root_claims = root._declarations.copy()
+    root = declaration._entry("")
+    root_claims = root.definition._declarations.copy()
+
+    contributions = {
+        "group": container(),
+        "group.value": leaf(),
+        "group.nested.value": leaf(),
+    }
 
     def fail(self, declaration_id, config):
-        if self.ref.path == failure_path:
+        if config is contributions[failure_path]:
             raise ValueError("registration failed")
         original(self, declaration_id, config)
 
     with monkeypatch.context() as patch:
-        patch.setattr(RefEntry, "_declare", fail)
-        with pytest.raises(ValueError, match="registration failed"):
-            schema.declare(
+        patch.setattr(EntryDef, "_declare", fail)
+        with pytest.raises(ValueError, match="registration failed") as caught:
+            declaration.declare(
                 {
-                    "stable": Schema.leaf(),
-                    "temporary": Schema.leaf(),
+                    "stable": leaf(),
+                    "temporary": leaf(),
                     "group": {
-                        "value": Schema.leaf(),
-                        "nested": {"value": Schema.leaf()},
+                        "": contributions["group"],
+                        "value": contributions["group.value"],
+                        "nested": {"value": contributions["group.nested.value"]},
                     },
                 }
             )
-    assert schema._child_names(()) == ("stable",)
-    assert schema.resolve_entry("stable")._declarations is stable
+        caught.match(f"Context path {failure_path!r}")
+    assert tuple(declaration._entries[""].children) == ("stable",)
+    assert declaration._entry("stable").definition._declarations is stable
     assert stable == original_claims
-    assert schema.resolve_entry("") is root
-    assert root._declarations == root_claims
+    assert declaration._entry("") is root
+    assert root.definition._declarations == root_claims
     for path in ("temporary", "group", "group.value", "group.nested.value"):
         with pytest.raises(KeyError):
-            schema.resolve(path)
-    remove = schema.declare({"group": {"value": Schema.leaf()}})
+            declaration._entry(path)
+    remove = declaration.declare({"group": {"value": leaf()}})
     remove()
-    assert schema._child_names(()) == ("stable",)
+    assert tuple(declaration._entries[""].children) == ("stable",)
 
 
 @pytest.mark.parametrize(
@@ -464,89 +432,88 @@ def test_failed_schema_registration_rolls_back_only_its_claims(
         [asyncio.CancelledError("right cancelled"), ValueError("left failed")],
     ],
 )
-def test_schema_disposal_collects_failures_and_replays_without_repeating(
+def test_store_disposal_collects_failures_and_replays_without_repeating(
     monkeypatch, failures: list[BaseException]
 ) -> None:
-    schema = Schema()
-    remove = schema.declare(
-        {"left": Schema.leaf(), "middle": Schema.leaf(), "right": Schema.leaf()}
-    )
-    left = schema.resolve_entry("left")._declarations
-    right = schema.resolve_entry("right")._declarations
-    original = Schema._delete_entry
+    ctx = Context()
+    initial = ctx.entry_defs
+    remove = ctx.declare({"left": leaf(), "middle": leaf(), "right": leaf()})
+    left = ctx.entry_def("left")
+    right = ctx.entry_def("right")
+    original = _Store._delete_entry
     calls = []
     by_path = dict(zip(("right", "left"), failures, strict=False))
 
-    def cleanup(self, entry):
-        calls.append(entry.ref.path)
-        original(self, entry)
-        if entry.ref.path in by_path:
-            raise by_path[entry.ref.path]
+    def cleanup(self, path):
+        calls.append(path)
+        original(self, path)
+        if path in by_path:
+            raise by_path[path]
 
-    monkeypatch.setattr(Schema, "_delete_entry", cleanup)
-    first_error = None
-    for _ in range(2):
-        with pytest.raises(type(exception_group("expected", failures))) as caught:
-            remove()
-        assert caught.value.exceptions == tuple(failures)
-        if first_error is None:
-            first_error = caught.value
-        else:
-            assert caught.value is first_error
+    with monkeypatch.context() as patch:
+        patch.setattr(_Store, "_delete_entry", cleanup)
+        first_error = None
+        for _ in range(2):
+            with pytest.raises(type(exception_group("expected", failures))) as caught:
+                remove()
+            assert caught.value.exceptions == tuple(failures)
+            if first_error is None:
+                first_error = caught.value
+            else:
+                assert caught.value is first_error
     assert calls == ["right", "middle", "left"]
-    assert not left and not right
-    assert schema._child_names(()) == ()
-    assert len(schema.resolve_entry("")._declarations) == 1
+    assert not left.alive and not right.alive
+    assert ctx.entry_defs == initial
+    ctx.dispose()
 
 
-def test_schema_rollback_cleanup_failure_preserves_registration_error(monkeypatch):
-    schema = Schema({"stable": Schema.leaf()})
+def test_store_rollback_cleanup_failure_preserves_registration_error(monkeypatch):
+    store = _Store()
+    store.declare({"stable": leaf()})
     cleanup_failure = RuntimeError("rollback failed")
-    original = Schema._delete_entry
+    original = _Store._delete_entry
 
-    def cleanup(self, entry):
-        original(self, entry)
+    def cleanup(self, path):
+        original(self, path)
         raise cleanup_failure
 
-    monkeypatch.setattr(Schema, "_delete_entry", cleanup)
+    monkeypatch.setattr(_Store, "_delete_entry", cleanup)
     with pytest.raises(type(exception_group("expected", [cleanup_failure]))) as caught:
-        schema.declare(
-            {"temporary": Schema.leaf(), "stable": Schema.leaf(mode="register")}
-        )
+        store.declare({"temporary": leaf(), "stable": leaf(mode="register")})
 
     assert caught.value.exceptions == (cleanup_failure,)
     assert isinstance(caught.value.__context__, ValueError)
-    assert "Conflicting Ref configurations" in str(caught.value.__context__)
+    assert "Conflicting path configurations" in str(caught.value.__context__)
     assert caught.value.__cause__ is None
-    assert schema._child_names(()) == ("stable",)
-    assert len(schema.resolve_entry("stable")._declarations) == 1
-    assert len(schema.resolve_entry("")._declarations) == 2
+    assert tuple(store._entries[""].children) == ("stable",)
+    assert len(store._entry("stable").definition._declarations) == 1
+    assert len(store._entry("").definition._declarations) == 2
 
 
-def test_schema_disposal_prevents_old_context_values_from_reappearing() -> None:
+def test_store_disposal_prevents_old_context_values_from_reappearing() -> None:
     root = Context()
-    remove_old = root.declare({"plugin": {"value": Schema.leaf(mode="register")}})
+    remove_old = root.declare({"plugin": {"value": leaf(mode="register")}})
     left = root.fork(scope=root.scope.fork())
     right = root.fork(scope=root.scope.fork())
-    old_ref = root.resolve("plugin.value")
-    left.register(old_ref, "left-old")
-    right.register(old_ref, "right-old")
+    old_path = "plugin.value"
+    left.register(old_path, "left-old")
+    right.register(old_path, "right-old")
     remove_old()
     with pytest.raises(ContextPathError, match="plugin.value"):
-        left.get(old_ref)
-    remove_new = root.declare({"plugin": {"value": Schema.leaf()}})
-    assert not left.exists(old_ref)
-    assert not right.exists(old_ref)
-    left.set(old_ref, "left-new")
-    assert left.get(old_ref) == "left-new"
-    assert not right.exists(old_ref)
+        left.get(old_path)
+    remove_new = root.declare({"plugin": {"value": leaf()}})
+    assert not left.exists(old_path)
+    assert not right.exists(old_path)
+    left.set(old_path, "left-new")
+    assert left.get(old_path) == "left-new"
+    assert not right.exists(old_path)
     remove_new()
     root.dispose()
 
 
-def test_context_view_tracks_the_live_schema_path() -> None:
+def test_context_view_tracks_the_live_declaration_path() -> None:
     ctx = Context()
-    remove_old = ctx.declare({"plugin": {"value": Schema.leaf()}})
+    remove_old = ctx.declare({"plugin": {"value": leaf()}})
     ctx.set("plugin.value", "old")
     view = ctx.get("plugin")
 
@@ -556,30 +523,29 @@ def test_context_view_tracks_the_live_schema_path() -> None:
     with pytest.raises(ContextPathError, match="plugin"):
         view.flatten()
 
-    remove_new = ctx.declare({"plugin": {"value": Schema.leaf()}})
+    remove_new = ctx.declare({"plugin": {"value": leaf()}})
     assert view.get("value", "missing") == "missing"
     ctx.set("plugin.value", "new")
     assert view.to_dict() == {"value": "new"}
     remove_new()
 
 
-def test_schema_can_be_built_before_or_through_context() -> None:
-    core = Schema({"plugin": {"base": Schema.leaf()}})
-    extension = Schema({"plugin": {"extra": Schema.leaf()}})
-    plugin_ref = extension.resolve("plugin.extra")
+def test_declarations_go_into_the_root_store() -> None:
+    core = {"plugin": {"base": leaf()}}
+    extension = {"plugin": {"extra": leaf()}}
+    plugin_path = "plugin.extra"
     root = Context()
     root.declare(core)
     child = root.fork()
-    remove_source_extension = core.declare(extension)
-    assert root._schema is not core
-    assert child._schema is root._schema
+
+    assert child._store is root._store
     with pytest.raises(KeyError):
-        child.resolve("plugin.extra")
+        child.entry_def("plugin.extra")
     remove_extension = root.declare(extension)
-    remove_source_extension()
-    child.set(plugin_ref, 1)
-    assert child.get(root.resolve("plugin.extra")) == 1
-    remove_local = child.declare({"context_only": Schema.leaf()})
+
+    child.set(plugin_path, 1)
+    assert child.get("plugin.extra") == 1
+    remove_local = child.declare({"context_only": leaf()})
     root.set("context_only", 2)
     assert child.get("context_only") == 2
     remove_local()
@@ -587,11 +553,11 @@ def test_schema_can_be_built_before_or_through_context() -> None:
         child.get("context_only")
     remove_extension()
     with pytest.raises(KeyError):
-        child.resolve("plugin.extra")
+        child.entry_def("plugin.extra")
     root.dispose()
 
 
-def test_context_requires_declared_keys_and_inherits_its_parent_schema() -> None:
+def test_context_requires_declared_keys_and_inherits_its_parent_declaration() -> None:
     root = Context()
     root.declare(R)
 
@@ -604,35 +570,32 @@ def test_context_requires_declared_keys_and_inherits_its_parent_schema() -> None
         with pytest.raises(ContextPathError, match="unknown"):
             operation()
 
-    foreign = Schema({"value": Schema.leaf()}).resolve("value")
     root.set("value", 1)
-    assert root.get(foreign) == 1
-    assert root.flatten() == {**root.get("$").flatten(), root.resolve("value"): 1}
+    assert root.get("value") == 1
+    assert root.flatten() == {**root.get("$").flatten(), "value": 1}
 
     unrelated = Context()
     unrelated.declare(R)
     assert unrelated.root is unrelated
-    assert unrelated._schema is not root._schema
+    assert unrelated._store is not root._store
     assert not unrelated.exists("value")
     child = root.fork()
-    assert child._schema is root._schema
+    assert child._store is root._store
     root.dispose()
     unrelated.dispose()
 
 
-def test_context_operations_respect_schema_leaf_and_container_roles() -> None:
-    schema = Schema(
-        {
-            "leaf": Schema.leaf(),
-            "container": {"child": Schema.leaf()},
-            "custom_container": {
-                "": Schema.container(),
-                "child": Schema.leaf(),
-            },
-        }
-    )
+def test_context_operations_respect_declaration_leaf_and_container_roles() -> None:
+    declaration = {
+        "leaf": leaf(),
+        "container": {"child": leaf()},
+        "custom_container": {
+            "": container(),
+            "child": leaf(),
+        },
+    }
     ctx = Context()
-    ctx.declare(schema)
+    ctx.declare(declaration)
 
     with pytest.raises(ContextPathError, match="container.*not a leaf"):
         ctx.set("container", 1)
@@ -646,7 +609,7 @@ def test_context_operations_respect_schema_leaf_and_container_roles() -> None:
         ctx.to_dict("leaf")
 
     with pytest.raises(ContextPathError, match="container.*not a leaf"):
-        ctx.set_many({"leaf": 1, "container": 2})
+        ctx.bind("container", None)
     assert not ctx.exists("leaf")
 
     ctx.set("leaf", {"child": 1})
@@ -661,51 +624,54 @@ def test_context_operations_respect_schema_leaf_and_container_roles() -> None:
 def test_context_crud_views_and_user_dict_leaves() -> None:
     settings = {"theme": "dark"}
     ctx = Context()
-    ctx.declare(R)
-    ctx.set_many(
+    ctx.declare(
         {
-            R.resolve("user.name"): "Ada",
-            R.resolve("user.age"): 37,
-            R.resolve("settings"): settings,
+            "user": R["user"],
+            "settings": R["settings"],
+            "missing": R["missing"],
+            "not_present": R["not_present"],
         }
     )
+    ctx.set("user.name", "Ada")
+    ctx.set("user.age", 37)
+    ctx.set("settings", settings)
 
-    assert ctx.get(R.resolve("user.name")) == "Ada"
-    assert ctx.get(R.resolve("missing"), "fallback") == "fallback"
-    assert ctx.exists(R.resolve("user.age"))
-    assert not ctx.exists(R.resolve("user.unknown"))
+    assert ctx.get("user.name") == "Ada"
+    assert ctx.get("missing", "fallback") == "fallback"
+    assert ctx.exists("user.age")
+    assert not ctx.exists("user.unknown")
     assert set(ctx.keys()) == {"$", "user", "settings"}
-    assert set(ctx.keys(R.resolve("user"))) == {"name", "age"}
+    assert set(ctx.keys("user")) == {"name", "age"}
     assert ctx.to_dict() == {
         "$": ctx.get("$").to_dict(),
         "user": {"name": "Ada", "age": 37},
         "settings": {"theme": "dark"},
     }
 
-    user = ctx.get(R.resolve("user"))
+    user = ctx.get("user")
     assert user.to_dict() == {"name": "Ada", "age": 37}
     assert user.get("name") == "Ada"
     assert user.exists("age")
     assert set(user.keys()) == {"name", "age"}
     assert ctx.flatten() == {
         **ctx.get("$").flatten(),
-        R.resolve("user.name"): "Ada",
-        R.resolve("user.age"): 37,
-        R.resolve("settings"): settings,
+        "user.name": "Ada",
+        "user.age": 37,
+        "settings": settings,
     }
     assert user.flatten() == {
-        R.resolve("user.name"): "Ada",
-        R.resolve("user.age"): 37,
+        "user.name": "Ada",
+        "user.age": 37,
     }
 
-    ctx.delete(R.resolve("user.age"))
-    assert not ctx.exists(R.resolve("user.age"))
-    ctx.delete(R.resolve("user.name"))
-    assert not ctx.exists(R.resolve("user"))
-    ctx.delete_many([R.resolve("settings"), R.resolve("not_present")])
-    assert ctx.to_dict() == {
-        "$": ctx.get("$").to_dict(),
-    }
+    ctx.delete("user.age")
+    assert not ctx.exists("user.age")
+    ctx.delete("user.name")
+    assert ctx.exists("user")
+    assert user.to_dict() == {}
+    ctx.delete("settings")
+    ctx.delete("not_present")
+    assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "user": {}}
 
 
 def test_context_creation_is_separate_from_declaration_and_assignment() -> None:
@@ -730,7 +696,7 @@ def test_context_creation_is_separate_from_declaration_and_assignment() -> None:
     assert ctx.to_dict() == {
         "$": ctx.get("$").to_dict(),
     }
-    assert [entry.ref.path for entry in ctx.entries] == [
+    assert list(ctx.entry_defs) == [
         "",
         "$",
         "$.tree",
@@ -740,25 +706,22 @@ def test_context_creation_is_separate_from_declaration_and_assignment() -> None:
         "$.eval.handlers",
         "$.inspection",
         "$.inspection.tree_rules",
-        "$.inspection.interpreters",
-        "$.inspection.type_names",
-        "$.inspection.raw_value_types",
     ]
     with pytest.raises(ContextPathError, match="value"):
-        ctx.set_many({"value": 1})
-    ctx.declare({"value": Schema.leaf()})
-    ctx.set_many({"value": 1})
+        ctx.set("value", 1)
+    ctx.declare({"value": leaf()})
+    ctx.set("value", 1)
     assert ctx.get("value") == 1
     ctx.dispose()
 
 
 def test_context_constructor_accepts_keyword_ownership_and_visibility() -> None:
     root = Context()
-    root.declare(R)
-    root.set_many({R.resolve("a.b.c"): 1})
+    root.declare({"a": R["a"], "c": R["c"]})
+    root.set("a.b.c", 1)
     child_scope = root.scope.fork()
     child = Context(parent=root, scope=child_scope)
-    child.set_many({R.resolve("c"): 3})
+    child.set("c", 3)
 
     assert child.parent is root
     assert child.scope is child_scope
@@ -774,92 +737,104 @@ def test_context_constructor_accepts_keyword_ownership_and_visibility() -> None:
         "c": 3,
         "a": {"b": {"c": 1}},
     }
-    assert child.to_dict(local=True) == {"c": 3}
+    assert child.to_dict(local=True) == {
+        "$": root.get("$").to_dict(),
+        "a": {"b": {}},
+        "c": 3,
+    }
 
     root.dispose()
 
 
 def test_context_path_errors_do_not_partially_mutate() -> None:
     ctx = Context()
-    ctx.declare(R)
-    ctx.set(R.resolve("blocked.child"), 1)
-
-    with pytest.raises(ContextPathError, match="blocked.*not a leaf"):
-        ctx.set(R.resolve("blocked"), 2)
-    assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "blocked": {"child": 1}}
-
-    with pytest.raises(ContextPathError, match="parent.*not a leaf"):
-        ctx.set_many({R.resolve("other"): 2, R.resolve("parent"): 1})
-    assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "blocked": {"child": 1}}
-
-    ctx.set(R.resolve("short"), 3)
-    with pytest.raises(ContextPathError, match="short.*not a container"):
-        list(ctx.keys(R.resolve("short")))
-    with pytest.raises(ContextPathError, match="short.*not a container"):
-        ctx.to_dict(R.resolve("short"))
-    with pytest.raises(ContextPathError):
-        ctx.get(R.resolve("absent"))
-
-
-def test_context_drop_and_update_are_separate_operations() -> None:
-    ctx = Context()
-    ctx.declare(R)
-    ctx.set_many(
+    ctx.declare(
         {
-            R.resolve("a.old"): 1,
-            R.resolve("a.keep"): 2,
-            R.resolve("other"): 3,
+            "blocked": R["blocked"],
+            "parent": R["parent"],
+            "short": R["short"],
+            "absent": R["absent"],
         }
     )
+    ctx.set("blocked.child", 1)
 
-    ctx.delete_many([R.resolve("a")])
-    ctx.set_many({R.resolve("a.new"): 4})
-    assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "a": {"new": 4}, "other": 3}
+    with pytest.raises(ContextPathError, match="blocked.*not a leaf"):
+        ctx.set("blocked", 2)
+    assert ctx.to_dict() == {
+        "$": ctx.get("$").to_dict(),
+        "blocked": {"child": 1},
+        "parent": {},
+    }
 
-    ctx.delete_many([R.resolve("a"), R.resolve("a.new")])
-    ctx.set_many({R.resolve("other"): 5})
-    assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "other": 5}
+    with pytest.raises(ContextPathError, match="parent.*not a leaf"):
+        ctx.set("parent", 1)
+    assert ctx.to_dict() == {
+        "$": ctx.get("$").to_dict(),
+        "blocked": {"child": 1},
+        "parent": {},
+    }
 
-    before = ctx.to_dict()
-    assert ctx.set_many({}) is None
-    assert ctx.delete_many([]) is None
-    assert ctx.to_dict() == before
+    ctx.set("short", 3)
+    with pytest.raises(ContextPathError, match="short.*not a container"):
+        list(ctx.keys("short"))
+    with pytest.raises(ContextPathError, match="short.*not a container"):
+        ctx.to_dict("short")
+    with pytest.raises(ContextPathError):
+        ctx.get("absent")
 
 
-def test_context_deletion_does_not_change_schema_structure_roles() -> None:
+def test_context_delete_and_set_are_separate_operations() -> None:
     ctx = Context()
-    ctx.declare(R)
-    ctx.set(R.resolve("a.b.c"), 1)
+    ctx.declare({"a": R["a"], "other": R["other"]})
+    ctx.set("a.old", 1)
+    ctx.set("a.keep", 2)
+    ctx.set("other", 3)
+
+    ctx.delete("a")
+    ctx.set("a.new", 4)
+    assert ctx.to_dict() == {
+        "$": ctx.get("$").to_dict(),
+        "a": {"b": {}, "new": 4},
+        "other": 3,
+    }
+
+    ctx.delete("a")
+    ctx.delete("a.new")
+    ctx.set("other", 5)
+    assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "a": {"b": {}}, "other": 5}
+
+
+def test_context_deletion_does_not_change_declaration_structure_roles() -> None:
+    ctx = Context()
+    ctx.declare({"a": R["a"], "settings": R["settings"]})
+    ctx.set("a.b.c", 1)
 
     with pytest.raises(ContextPathError, match="a.*not a leaf"):
-        ctx.set(R.resolve("a"), 2)
+        ctx.set("a", 2)
     assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "a": {"b": {"c": 1}}}
 
-    ctx.delete(R.resolve("a"))
-    assert not ctx.exists(R.resolve("a"))
+    ctx.delete("a")
+    assert ctx.exists("a")
+    assert ctx.to_dict("a") == {"b": {}}
     with pytest.raises(ContextPathError, match="a.*not a leaf"):
-        ctx.set(R.resolve("a"), 5)
-    ctx.set(R.resolve("a.b.d"), 6)
+        ctx.set("a", 5)
+    ctx.set("a.b.d", 6)
     assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "a": {"b": {"d": 6}}}
 
-    ctx.set(R.resolve("settings"), {"theme": "dark"})
-    ctx.delete(R.resolve("settings"))
+    ctx.set("settings", {"theme": "dark"})
+    ctx.delete("settings")
     with pytest.raises(ContextPathError, match="settings.*not a container"):
-        ctx.to_dict(R.resolve("settings"))
+        ctx.to_dict("settings")
 
 
 def test_context_mutation_validates_before_inplace_apply() -> None:
     ctx = Context()
-    ctx.declare(R)
-    ctx.set_many(
-        {
-            R.resolve("a.b.c"): 1,
-            R.resolve("blocked.child"): 2,
-            R.resolve("other"): 3,
-        }
-    )
+    ctx.declare({"a": R["a"], "blocked": R["blocked"], "other": R["other"]})
+    ctx.set("a.b.c", 1)
+    ctx.set("blocked.child", 2)
+    ctx.set("other", 3)
     with pytest.raises(ContextPathError, match="blocked.*not a leaf"):
-        ctx.set_many({R.resolve("a.new"): 4, R.resolve("blocked"): 5})
+        ctx.set("blocked", 5)
     assert ctx.to_dict() == {
         "$": ctx.get("$").to_dict(),
         "a": {"b": {"c": 1}},
@@ -867,9 +842,9 @@ def test_context_mutation_validates_before_inplace_apply() -> None:
         "other": 3,
     }
 
-    ctx.set(R.resolve("a.b.c"), 6)
-    ctx.set(R.resolve("a.new"), 7)
-    assert ctx.to_dict(R.resolve("a")) == {"b": {"c": 6}, "new": 7}
+    ctx.set("a.b.c", 6)
+    ctx.set("a.new", 7)
+    assert ctx.to_dict("a") == {"b": {"c": 6}, "new": 7}
 
 
 @given(
@@ -891,7 +866,8 @@ def test_context_eval_engine_flatten_round_trip(tree: Any) -> None:
 def test_context_is_an_opaque_tree_leaf() -> None:
     ctx = Context()
     ctx.declare(R)
-    ctx.set_many({R.resolve("a.b.c"): 1, R.resolve("c"): 2})
+    ctx.set("a.b.c", 1)
+    ctx.set("c", 2)
 
     leaves, definition = flatten(ctx, rules=DATA_RULES)
     rebuilt = definition.unflatten(leaves)
@@ -903,68 +879,67 @@ def test_flatten_reconstructs_context_without_copying_leaf_values() -> None:
     shared_marker = object()
     ctx = Context()
     ctx.declare(R)
-    ctx.set_many(
-        {
-            R.resolve("branch.value"): shared_mapping,
-            R.resolve("branch.marker"): shared_marker,
-            R.resolve("other"): shared_mapping,
-        }
-    )
+    ctx.set("branch.value", shared_mapping)
+    ctx.set("branch.marker", shared_marker)
+    ctx.set("other", shared_mapping)
 
     flattened = {
-        ref: value for ref, value in ctx.flatten().items() if ref.parts[0] != "$"
+        path: value
+        for path, value in ctx.flatten().items()
+        if not path.startswith("$.")
     }
     rebuilt = Context()
     rebuilt.declare(R)
-    rebuilt.set_many(flattened)
+    for path, value in flattened.items():
+        rebuilt.set(path, value)
 
     assert flattened == {
-        R.resolve("branch.value"): shared_mapping,
-        R.resolve("branch.marker"): shared_marker,
-        R.resolve("other"): shared_mapping,
+        "branch.value": shared_mapping,
+        "branch.marker": shared_marker,
+        "other": shared_mapping,
     }
-    assert rebuilt.get(R.resolve("branch.value")) is shared_mapping
-    assert rebuilt.get(R.resolve("branch.marker")) is shared_marker
-    assert rebuilt.get(R.resolve("other")) is shared_mapping
+    assert rebuilt.get("branch.value") is shared_mapping
+    assert rebuilt.get("branch.marker") is shared_marker
+    assert rebuilt.get("other") is shared_mapping
 
-    rebuilt.set(R.resolve("branch.added"), "rebuilt-only")
-    rebuilt.delete(R.resolve("branch.marker"))
-    assert not ctx.exists(R.resolve("branch.added"))
-    assert ctx.exists(R.resolve("branch.marker"))
+    rebuilt.set("branch.added", "rebuilt-only")
+    rebuilt.delete("branch.marker")
+    assert not ctx.exists("branch.added")
+    assert ctx.exists("branch.marker")
 
     shared_mapping["items"].append(3)
-    assert rebuilt.get(R.resolve("branch.value"))["items"] == [1, 2, 3]
-    assert ctx.get(R.resolve("branch.value"))["items"] == [1, 2, 3]
+    assert rebuilt.get("branch.value")["items"] == [1, 2, 3]
+    assert ctx.get("branch.value")["items"] == [1, 2, 3]
 
-    assert ctx.get(R.resolve("branch")).flatten() == {
-        R.resolve("branch.value"): shared_mapping,
-        R.resolve("branch.marker"): shared_marker,
+    assert ctx.get("branch").flatten() == {
+        "branch.value": shared_mapping,
+        "branch.marker": shared_marker,
     }
 
 
 def test_to_dict_is_a_nested_projection_while_flatten_preserves_leaf_paths() -> None:
-    leaf_schema = Schema({"settings": Schema.leaf()})
-    tree_schema = Schema({"settings": {"theme": Schema.leaf()}})
+    leaf_declaration = {"settings": leaf()}
+    tree_declaration = {"settings": {"theme": leaf()}}
     mapping_leaf = Context()
-    mapping_leaf.declare(leaf_schema)
-    mapping_leaf.set_many({leaf_schema.resolve("settings"): {"theme": "dark"}})
+    mapping_leaf.declare(leaf_declaration)
+    mapping_leaf.set("settings", {"theme": "dark"})
     structured = Context()
-    structured.declare(tree_schema)
-    structured.set_many({tree_schema.resolve("settings.theme"): "dark"})
+    structured.declare(tree_declaration)
+    structured.set("settings.theme", "dark")
 
     assert mapping_leaf.get("settings") == structured.to_dict("settings")
     assert mapping_leaf.flatten() == {
         **mapping_leaf.get("$").flatten(),
-        leaf_schema.resolve("settings"): {"theme": "dark"},
+        "settings": {"theme": "dark"},
     }
     assert structured.flatten() == {
         **structured.get("$").flatten(),
-        tree_schema.resolve("settings.theme"): "dark",
+        "settings.theme": "dark",
     }
 
 
 def test_context_fork_shares_its_scope_by_default() -> None:
-    value = R.resolve("runtime.value")
+    value = "runtime.value"
     root = Context()
     root.declare(R)
     child = root.fork()
@@ -987,7 +962,7 @@ def test_context_fork_shares_its_scope_by_default() -> None:
 
 
 def test_context_explicit_child_scope_has_live_inheritance_and_local_writes() -> None:
-    value = R.resolve("runtime.value")
+    value = "runtime.value"
     root = Context()
     root.declare(R)
     child = root.fork(scope=root.scope.fork())
@@ -1013,11 +988,11 @@ def test_context_explicit_child_scope_has_live_inheritance_and_local_writes() ->
 
 
 def test_context_lifecycle_parent_and_scope_visibility_are_orthogonal() -> None:
-    value = R.resolve("value")
+    value = "value"
     root = Context()
     root.declare(R)
-    left_scope = Scope(label="left")
-    right_scope = Scope(label="right")
+    left_scope = root.scope.fork(label="left")
+    right_scope = root.scope.fork(label="right")
     left = root.fork(scope=left_scope)
     right = root.fork(scope=right_scope)
 
@@ -1033,7 +1008,7 @@ def test_context_lifecycle_parent_and_scope_visibility_are_orthogonal() -> None:
 
 
 def test_independent_context_roots_do_not_share_data_through_a_scope() -> None:
-    value = R.resolve("value")
+    value = "value"
     shared_scope = Scope(label="shared")
     left = Context(scope=shared_scope)
     left.declare(R)
@@ -1053,17 +1028,20 @@ def test_context_crud_uses_only_the_bound_scope() -> None:
         Context.keys,
         Context.to_dict,
         Context.flatten,
-        Context.set_many,
-        Context.delete_many,
+        Context.bind,
         Context.set,
         Context.register,
-        Context.register_many,
-        Context.resolve_entries,
+        Context.entry_def,
         Context.delete,
     )
 
     for operation in operations:
         assert "scope" not in inspect.signature(operation).parameters
+    assert tuple(inspect.signature(Context.bind).parameters) == (
+        "self",
+        "path",
+        "binding",
+    )
     assert "scope" in inspect.signature(Context.fork).parameters
 
 
@@ -1071,111 +1049,112 @@ def test_context_bind_shares_only_the_selected_leaf() -> None:
     root = Context()
     root.declare(R)
     identity = Identity(blocked=True)
-    left = root.derive(
-        bindings={R.resolve("value"): ScopeBinding((identity,), blocked=False)}
-    )
-    right = root.derive(
-        bindings={R.resolve("value"): ScopeBinding((identity,), blocked=False)}
-    )
-    left.set(R.resolve("value"), "shared")
-    left.set(R.resolve("runtime.value"), "left-only")
+    left = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
+    right = root.derive(bindings={"value": ScopeBinding((identity,), blocked=False)})
+    left.set("value", "shared")
+    left.set("runtime.value", "left-only")
 
-    assert right.get(R.resolve("value"), local=True) == "shared"
-    assert not right.exists(R.resolve("runtime.value"), local=True)
-    right.delete(R.resolve("value"))
-    assert not left.exists(R.resolve("value"), local=True)
+    assert right.get("value", local=True) == "shared"
+    assert not right.exists("runtime.value", local=True)
+    right.delete("value")
+    assert not left.exists("value", local=True)
     root.dispose()
 
 
 def test_context_read_operations_can_select_local_or_effective_data() -> None:
     root = Context()
-    root.declare(R)
-    root.set(R.resolve("group.parent"), 1)
+    root.declare({"group": R["group"]})
+    root.set("group.parent", 1)
     child = root.fork(scope=root.scope.fork())
-    child.set(R.resolve("group.child"), 2)
+    child.set("group.child", 2)
 
-    assert tuple(child.keys(R.resolve("group"))) == ("child", "parent")
-    assert tuple(child.keys(R.resolve("group"), local=True)) == ("child",)
+    assert tuple(child.keys("group")) == ("child", "parent")
+    assert tuple(child.keys("group", local=True)) == ("child",)
     assert child.to_dict() == {
         "$": child.get("$").to_dict(),
         "group": {"child": 2, "parent": 1},
     }
-    assert child.to_dict(local=True) == {"group": {"child": 2}}
+    assert child.to_dict(local=True) == {
+        "$": root.get("$").to_dict(),
+        "group": {"child": 2},
+    }
     assert child.flatten() == {
         **child.get("$").flatten(),
-        R.resolve("group.child"): 2,
-        R.resolve("group.parent"): 1,
+        "group.child": 2,
+        "group.parent": 1,
     }
-    assert child.flatten(local=True) == {R.resolve("group.child"): 2}
-    assert child.get(R.resolve("group.child"), local=True) == 2
+    assert child.flatten(local=True) == {
+        **root.get("$").flatten(),
+        "group.child": 2,
+    }
+    assert child.get("group.child", local=True) == 2
 
 
 def test_context_views_follow_later_parent_and_child_changes() -> None:
     root = Context()
     root.declare(R)
-    root.set(R.resolve("group.initial"), 1)
+    root.set("group.initial", 1)
     child = root.fork(scope=root.scope.fork())
-    view = child.get(R.resolve("group"))
+    view = child.get("group")
 
-    root.set(R.resolve("group.later"), 2)
-    child.set(R.resolve("group.local"), 3)
+    root.set("group.later", 2)
+    child.set("group.local", 3)
     assert view.to_dict() == {
         "local": 3,
         "initial": 1,
         "later": 2,
     }
 
-    child.delete(R.resolve("group.local"))
-    root.delete_many([R.resolve("group.initial"), R.resolve("group.later")])
-    with pytest.raises(ContextPathError):
-        view.to_dict()
+    child.delete("group.local")
+    root.delete("group.initial")
+    root.delete("group.later")
+    assert view.to_dict() == {}
 
 
 def test_context_structural_lookup_merges_declared_container_branches() -> None:
     root = Context()
     root.declare(R)
-    root.set(R.resolve("a.b.c"), 1)
+    root.set("a.b.c", 1)
 
     child = root.fork(scope=root.scope.fork())
-    child.set(R.resolve("a.b.d"), 2)
-    assert child.to_dict(R.resolve("a.b")) == {"d": 2, "c": 1}
+    child.set("a.b.d", 2)
+    assert child.to_dict("a.b") == {"d": 2, "c": 1}
 
-    root.set(R.resolve("a.from_oldest"), True)
-    child.set(R.resolve("a.from_nearest"), True)
-    assert child.to_dict(R.resolve("a")) == {
+    root.set("a.from_oldest", True)
+    child.set("a.from_nearest", True)
+    assert child.to_dict("a") == {
         "b": {"d": 2, "c": 1},
         "from_nearest": True,
         "from_oldest": True,
     }
 
-    child.set(R.resolve("a.b.c"), 3)
-    assert child.to_dict(R.resolve("a.b")) == {"d": 2, "c": 3}
+    child.set("a.b.c", 3)
+    assert child.to_dict("a.b") == {"d": 2, "c": 3}
 
 
-def test_context_views_follow_schema_structure_and_declaration_order() -> None:
-    schema = Schema(
-        {
-            "group": {
-                "first": Schema.leaf(),
-                "nested": {"value": Schema.leaf()},
-                "empty": {"value": Schema.leaf()},
-            }
+def test_context_views_follow_declaration_structure_and_declaration_order() -> None:
+    declaration = {
+        "group": {
+            "first": leaf(),
+            "nested": {"value": leaf()},
+            "empty": {"value": leaf()},
         }
-    )
+    }
     ctx = Context()
-    ctx.declare(schema)
+    ctx.declare(declaration)
     ctx.set("group.nested.value", 2)
     ctx.set("group.first", 1)
     view = ctx.get("group")
 
-    assert tuple(ctx.keys("group")) == ("first", "nested")
-    assert tuple(view.keys()) == ("first", "nested")
-    assert list(ctx.to_dict("group")) == ["first", "nested"]
-    assert not ctx.exists("group.empty")
+    assert tuple(ctx.keys("group")) == ("first", "nested", "empty")
+    assert tuple(view.keys()) == ("first", "nested", "empty")
+    assert list(ctx.to_dict("group")) == ["first", "nested", "empty"]
+    assert ctx.exists("group.empty")
+    assert view.to_dict("empty") == {}
 
-    ctx.declare({"group": {"later": Schema.leaf()}})
+    ctx.declare({"group": {"later": leaf()}})
     ctx.set("group.later", 3)
-    assert tuple(view.keys()) == ("first", "nested", "later")
+    assert tuple(view.keys()) == ("first", "nested", "empty", "later")
 
 
 def test_explicit_identity_routes_merge_container_leaves() -> None:
@@ -1193,12 +1172,12 @@ def test_explicit_identity_routes_merge_container_leaves() -> None:
             "a.root": ScopeBinding((Identity(), right_id)),
         }
     )
-    assert child.to_dict("a") == {"left": 2, "root": 3}
+    assert child.to_dict("a") == {"b": {}, "left": 2, "root": 3}
     root.dispose()
 
 
 def test_context_registration_shadows_inheritance_and_is_exactly_reversible() -> None:
-    value = R.resolve("service")
+    value = "service"
     root = Context()
     root.declare(R)
     remove_root = root.register(value, "root")
@@ -1220,7 +1199,7 @@ def test_context_registration_shadows_inheritance_and_is_exactly_reversible() ->
 
 
 def test_context_assignment_paths_reject_registration() -> None:
-    value = R.resolve("value")
+    value = "value"
     ctx = Context()
     ctx.declare(R)
     with pytest.raises(ContextPathError, match="requires 'register'"):
@@ -1231,7 +1210,7 @@ def test_context_assignment_paths_reject_registration() -> None:
 
 
 def test_context_barrier_survives_registration_removal() -> None:
-    value = R.resolve("service")
+    value = "service"
     root = Context()
     root.declare(R)
     root.register(value, "root")
@@ -1252,7 +1231,7 @@ def test_context_barrier_survives_registration_removal() -> None:
 
 @pytest.mark.parametrize("mode", ["scope", "identity"])
 def test_context_barrier_stops_parent_lookup(mode) -> None:
-    value = R.resolve("value")
+    value = "value"
     root = Context()
     root.declare(R)
     root.set(value, "root")
@@ -1287,51 +1266,50 @@ def test_context_derive_bindings_require_declared_leaves(binding: ScopeBinding) 
     ctx.declare(R)
 
     with pytest.raises(ContextPathError, match="container.*not a leaf"):
-        ctx.derive(bindings={R.resolve("group"): binding})
+        ctx.derive(bindings={"group": binding})
 
 
-def test_context_register_disposer_prunes_a_temporary_container() -> None:
+def test_context_register_disposer_preserves_declared_containers() -> None:
     ctx = Context()
-    ctx.declare(Schema({"a": {"b": {"c": Schema.leaf(mode="register")}}}))
+    ctx.declare({"a": {"b": {"c": leaf(mode="register")}}})
 
-    remove = ctx.register(R.resolve("a.b.c"), "temporary")
-    assert ctx.get(R.resolve("a.b.c")) == "temporary"
+    remove = ctx.register("a.b.c", "temporary")
+    assert ctx.get("a.b.c") == "temporary"
     remove()
 
-    assert not ctx.exists(R.resolve("a"))
-    assert not ctx.exists(R.resolve("a.b"), local=True)
+    assert ctx.exists("a")
+    assert ctx.exists("a.b", local=True)
+    assert not ctx.exists("a.b.c")
+    assert ctx.to_dict("a") == {"b": {}}
 
 
-def test_context_register_prunes_shared_temporary_branches_in_any_order() -> None:
+def test_context_registration_withdrawals_leave_an_empty_container() -> None:
     ctx = Context()
-    ctx.declare(
-        Schema(
-            {"a": {name: Schema.leaf(mode="register") for name in ("first", "second")}}
-        )
-    )
+    ctx.declare({"a": {name: leaf(mode="register") for name in ("first", "second")}})
 
-    remove_first = ctx.register(R.resolve("a.first"), 1)
-    remove_second = ctx.register(R.resolve("a.second"), 2)
+    remove_first = ctx.register("a.first", 1)
+    remove_second = ctx.register("a.second", 2)
     remove_first()
-    assert ctx.to_dict(R.resolve("a")) == {"second": 2}
+    assert ctx.to_dict("a") == {"second": 2}
     remove_second()
 
-    assert not ctx.exists(R.resolve("a"))
+    assert ctx.exists("a")
+    assert ctx.to_dict("a") == {}
 
 
-def test_revoking_a_registration_prunes_its_temporary_branches() -> None:
+def test_repeated_withdrawal_preserves_an_empty_container() -> None:
     ctx = Context()
-    ctx.declare(
-        Schema({"a": {name: Schema.leaf(mode="register") for name in ("old", "new")}})
-    )
+    ctx.declare({"a": {name: leaf(mode="register") for name in ("old", "new")}})
 
-    stale_disposer = ctx.register(R.resolve("a.old"), 1)
+    stale_disposer = ctx.register("a.old", 1)
     stale_disposer()
-    assert not ctx.exists(R.resolve("a"))
+    assert ctx.exists("a")
+    assert ctx.to_dict("a") == {}
 
-    remove_new = ctx.register(R.resolve("a.new"), 2)
+    remove_new = ctx.register("a.new", 2)
     remove_new()
-    assert not ctx.exists(R.resolve("a"))
+    assert ctx.exists("a")
+    assert ctx.to_dict("a") == {}
     stale_disposer()
 
 
@@ -1340,10 +1318,10 @@ def test_context_register_disposer_does_not_retain_removed_payload() -> None:
         pass
 
     ctx = Context()
-    ctx.declare(Schema({"payload": Schema.leaf(mode="register")}))
+    ctx.declare({"payload": leaf(mode="register")})
     payload = Payload()
     payload_ref = weakref.ref(payload)
-    dispose = ctx.register(R.resolve("payload"), payload)
+    dispose = ctx.register("payload", payload)
 
     dispose()
     del payload
@@ -1357,7 +1335,7 @@ def test_context_parent_retains_children_until_explicit_disposal() -> None:
     class Payload:
         pass
 
-    value = R.resolve("payload")
+    value = "payload"
     root = Context()
     root.declare(R)
     child = root.fork(scope=root.scope.fork())
@@ -1382,45 +1360,44 @@ def test_context_parent_retains_children_until_explicit_disposal() -> None:
     assert not root.exists(value)
 
 
-def test_context_removes_a_container_after_its_last_local_leaf() -> None:
+def test_context_keeps_a_container_after_removing_its_last_local_leaf() -> None:
     root = Context()
     root.declare(
-        Schema(
-            {
-                "a": {
-                    "root": Schema.leaf(),
-                    "regular": Schema.leaf(),
-                    "temporary": Schema.leaf(mode="register"),
-                }
+        {
+            "a": {
+                "root": leaf(),
+                "regular": leaf(),
+                "temporary": leaf(mode="register"),
             }
-        )
+        }
     )
-    root.set(R.resolve("a.root"), "root")
+    root.set("a.root", "root")
     child = root.fork(scope=root.scope.fork())
 
-    remove = child.register(R.resolve("a.temporary"), 1)
-    child.set(R.resolve("a.regular"), 2)
-    child.delete(R.resolve("a.regular"))
+    remove = child.register("a.temporary", 1)
+    child.set("a.regular", 2)
+    child.delete("a.regular")
     remove()
 
-    assert child.to_dict(R.resolve("a")) == {"root": "root"}
-    assert not child.exists(R.resolve("a"), local=True)
+    assert child.to_dict("a") == {"root": "root"}
+    assert child.exists("a", local=True)
+    assert child.to_dict("a", local=True) == {}
 
 
 def test_context_keeps_user_mappings_as_atomic_leaves() -> None:
     settings = {"theme": "dark"}
     ctx = Context()
     ctx.declare(R)
-    ctx.set_many({R.resolve("settings"): settings})
+    ctx.set("settings", settings)
 
-    assert ctx.get(R.resolve("settings")) is settings
+    assert ctx.get("settings") is settings
     with pytest.raises(ContextPathError, match="theme"):
         ctx.exists("settings.theme")
-    assert ctx.flatten() == {**ctx.get("$").flatten(), R.resolve("settings"): settings}
+    assert ctx.flatten() == {**ctx.get("$").flatten(), "settings": settings}
 
 
 def test_flatten_can_materialize_an_effective_context() -> None:
-    value = R.resolve("value")
+    value = "value"
     root = Context()
     root.declare(R)
     root.set(value, 1)
@@ -1428,7 +1405,7 @@ def test_flatten_can_materialize_an_effective_context() -> None:
 
     snapshot = Context()
     snapshot.declare(R)
-    snapshot.set_many({value: child.get(value)})
+    snapshot.set(value, child.get(value))
     assert snapshot.parent is None
     assert snapshot.get(value) == 1
 
@@ -1438,18 +1415,18 @@ def test_flatten_can_materialize_an_effective_context() -> None:
 
 
 def test_flatten_cannot_implicitly_recreate_registration_ownership() -> None:
-    value = R.resolve("value")
-    schema = Schema({"value": Schema.leaf(mode="register")})
+    value = "value"
+    declaration = {"value": leaf(mode="register")}
     ctx = Context()
-    ctx.declare(schema)
+    ctx.declare(declaration)
     dispose = ctx.register(value, 1)
 
     with pytest.raises(ContextPathError, match="register"):
         context_4 = Context()
-        context_4.declare(schema)
-        context_4.set_many(ctx.flatten())
+        context_4.declare(declaration)
+        context_4.set(value, ctx.flatten()[value])
     snapshot = Context()
-    snapshot.declare(schema)
+    snapshot.declare(declaration)
     snapshot.register(value, 2)
     assert snapshot.get(value) == 2
     assert ctx.get(value) == 1

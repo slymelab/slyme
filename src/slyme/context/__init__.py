@@ -10,31 +10,21 @@ from .compose import (
     ComposeRegistration,
     ComposeView,
 )
-from .core import Context
-from .default import (
-    DATA_TREE_REF,
-    EVALUATORS_REF,
-    INSPECTION_INTERPRETERS_REF,
-    INSPECTION_RAW_VALUE_TYPES_REF,
-    INSPECTION_TREE_RULES_REF,
-    INSPECTION_TYPE_NAMES_REF,
-)
+from .core import Context, ContextView
 from .lifecycle import Lifecycle
-from .schema import (
-    ContextKey,
-    ContextPathError,
-    Metadata,
-    Ref,
-    RefConfig,
-    RefContainerConfig,
-    RefDeclaration,
-    RefEntry,
-    RefLeafConfig,
-    Schema,
-    ref,
-)
 from .scope import Identity, Scope, ScopeBinding
-from .store import ContextStore
+from .store import (
+    Config,
+    ContainerConfig,
+    ContextPathError,
+    Declaration,
+    DeclarationTree,
+    EntryDef,
+    LeafConfig,
+    Metadata,
+    container,
+    leaf,
+)
 
 __all__ = [
     "Compose",
@@ -43,26 +33,19 @@ __all__ = [
     "ComposeRegistration",
     "ComposeView",
     "Context",
-    "ContextKey",
+    "ContextView",
     "ContextPathError",
-    "ContextStore",
-    "DATA_TREE_REF",
-    "EVALUATORS_REF",
-    "INSPECTION_TREE_RULES_REF",
-    "INSPECTION_INTERPRETERS_REF",
-    "INSPECTION_TYPE_NAMES_REF",
-    "INSPECTION_RAW_VALUE_TYPES_REF",
     "Lifecycle",
     "Identity",
     "Metadata",
-    "Ref",
-    "ref",
-    "RefConfig",
-    "RefContainerConfig",
-    "RefDeclaration",
-    "RefEntry",
-    "RefLeafConfig",
-    "Schema",
+    "Config",
+    "ContainerConfig",
+    "Declaration",
+    "DeclarationTree",
+    "EntryDef",
+    "LeafConfig",
     "Scope",
     "ScopeBinding",
+    "container",
+    "leaf",
 ]

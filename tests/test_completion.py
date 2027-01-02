@@ -7,7 +7,6 @@ from collections.abc import Awaitable
 import pytest
 
 from slyme.context import Context
-from slyme.context.default import EVALUATORS_REF
 from slyme.execution import SharedAwaitable, await_result, continuation
 from slyme.node import Node, auto, eval_tree, node, sequential_exec, wrap
 from slyme.utils.exception import BaseExceptionGroup
@@ -228,15 +227,16 @@ async def test_evaluation_runs_sync_batches_before_awaiting_async_results(
 
     ctx = Context()
     ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(
-            ctx.scope, {int: asynchronous, str: synchronous}
+        lambda: ctx.get("$.eval.handlers").register(
+            ctx.scope,
+            {int: asynchronous, bytes: synchronous, object: lambda ctx, values: values},
         )
     )
     marker = object()
-    assert await await_result(eval_tree(ctx, [1, marker, "x", 2])) == [
+    assert await await_result(eval_tree(ctx, [1, marker, b"x", 2])) == [
         2,
         marker,
-        "X",
+        b"X",
         3,
     ]
     assert calls == ["sync", "async"]

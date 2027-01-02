@@ -5,7 +5,7 @@ from types import MappingProxyType
 
 import pytest
 
-from slyme.context import Context, Metadata, Schema
+from slyme.context import Context, Metadata, leaf
 from slyme.execution import await_result, continuation
 from slyme.node import Node, auto, node, wrap
 
@@ -165,7 +165,7 @@ def test_decorating_snapshots_params_and_partial_defers_auto():
     for value in (1, 2):
         ctx = Context()
         try:
-            ctx.declare({"value": Schema.leaf()})
+            ctx.declare({"value": leaf()})
             ctx.set("value", value)
             runtime = (ctx,)
             assert second(*runtime) == (value, payload)

@@ -2,54 +2,53 @@ from __future__ import annotations
 
 import pytest
 
-from slyme.context import Context, Ref, Schema, ScopeBinding
+from slyme.context import Context, ScopeBinding, leaf
 from slyme.context.core import ContextPathError, ContextView
+from slyme.context.store import _Store
 from slyme.node import auto, node
 
 
 @pytest.mark.parametrize("path", [".", ".value", "value.", "value..child"])
 def test_root_path_does_not_allow_empty_segments_inside_other_paths(path: str) -> None:
-    with pytest.raises(ValueError, match="Invalid Ref path"):
-        Ref(path)
+    with pytest.raises(ValueError, match="Invalid Context path"):
+        _Store().entry_def(path)
 
 
-@pytest.mark.parametrize("key", ["", Ref("")])
 @pytest.mark.parametrize("local", [False, True])
-def test_root_with_defaults_is_a_readable_view(key: str | Ref, local: bool) -> None:
+def test_root_with_defaults_is_a_readable_view(local: bool) -> None:
+    path = ""
     ctx = Context()
-    view = ctx.get(key, None, local=local)
+    view = ctx.get(path, None, local=local)
     assert isinstance(view, ContextView)
-    assert ctx.exists(key, local=local)
-    assert ctx.keys(key, local=local) == ("$",)
-    assert ctx.to_dict(key, local=local) == {"$": ctx.get("$").to_dict()}
+    assert ctx.exists(path, local=local)
+    assert ctx.keys(path, local=local) == ("$",)
+    assert ctx.to_dict(path, local=local) == {"$": ctx.get("$").to_dict()}
     assert view.exists("", local=local)
     assert view.get("", local=local) == view
     assert view.keys(local=local) == ("$",)
     assert view.to_dict(local=local) == {"$": ctx.get("$").to_dict()}
     assert view.flatten(local=local) == ctx.get("$").flatten()
-    assert len(ctx._store._data) == 6
+    assert len(ctx.flatten()) == 3
     with pytest.raises(ContextPathError, match="register"):
-        ctx.delete(key)
-    with pytest.raises(ContextPathError, match="register"):
-        ctx.delete_many([key])
-    assert ctx.get(key) == view
+        ctx.delete(path)
+    assert ctx.get(path) == view
     ctx.dispose()
     with pytest.raises(RuntimeError, match="disposed"):
         view.to_dict()
     with pytest.raises(RuntimeError, match="disposed"):
-        ctx.get(key)
+        ctx.get(path)
 
 
 def test_root_view_remains_live_across_declaration_value_and_cleanup_changes() -> None:
     ctx = Context()
     view = ctx.get("")
-    remove = ctx.declare({"group": {"value": Schema.leaf()}})
+    remove = ctx.declare({"group": {"value": leaf()}})
     ctx.set("group.value", 3)
     assert view.keys() == ("$", "group")
     assert view.get("group.value") == 3
-    assert ctx.get(Ref("group.value")) == 3
+    assert ctx.get("group.value") == 3
     assert view.to_dict() == {"$": ctx.get("$").to_dict(), "group": {"value": 3}}
-    assert view.flatten() == {**ctx.get("$").flatten(), Ref("group.value"): 3}
+    assert view.flatten() == {**ctx.get("$").flatten(), "group.value": 3}
 
     nested = view.get("group")
     assert nested.get("") == nested
@@ -58,60 +57,50 @@ def test_root_view_remains_live_across_declaration_value_and_cleanup_changes() -
     assert nested.to_dict("") == nested.to_dict() == {"value": 3}
 
     ctx.delete("group")
-    assert view.to_dict() == {"$": ctx.get("$").to_dict()}
-    assert view.keys() == ("$",)
+    assert view.to_dict() == {"$": ctx.get("$").to_dict(), "group": {}}
+    assert view.keys() == ("$", "group")
     assert view.flatten() == ctx.get("$").flatten()
-    assert not ctx.exists("group")
+    assert ctx.exists("group")
+    assert nested.to_dict() == {}
+    remove()
+    assert view.keys() == ("$",)
     with pytest.raises(ContextPathError):
         nested.to_dict()
-    remove()
-    assert ctx.get("") == view
-    assert ctx.resolve("") == Ref("")
+    assert ctx.entry_def("", role="container") is ctx.entry_defs[""]
+
     assert view.to_dict() == {"$": ctx.get("$").to_dict()}
     ctx.dispose()
 
 
-@pytest.mark.parametrize("key", ["", Ref("")])
-@pytest.mark.parametrize(
-    "operation", ["set", "register", "set_many", "register_many", "bind", "block"]
-)
-def test_root_rejects_leaf_operations_without_partial_writes(
-    key: str | Ref, operation: str
-) -> None:
+@pytest.mark.parametrize("operation", ["set", "register", "bind", "block"])
+def test_root_rejects_leaf_operations_without_partial_writes(operation: str) -> None:
+    path = ""
     ctx = Context()
-    ctx.declare(Schema({"value": Schema.leaf()}))
+    ctx.declare({"value": leaf()})
     initial_effects = tuple(ctx._lifecycle._effects)
-    ctx.set_many({"value": 1})
+    ctx.set("value", 1)
     with pytest.raises(ContextPathError, match="container, not a leaf"):
-        if operation == "set_many":
-            ctx.set_many({"value": 2, key: {}})
-        elif operation == "register_many":
-            ctx.register_many({key: {}})
-        elif operation == "bind":
-            ctx.derive(bindings={key: ScopeBinding()})
+        if operation == "bind":
+            ctx.bind(path, ScopeBinding())
         elif operation == "block":
-            ctx.derive(bindings={key: ScopeBinding(blocked=True)})
+            ctx.derive(bindings={path: ScopeBinding(blocked=True)})
         else:
-            getattr(ctx, operation)(key, {})
+            getattr(ctx, operation)(path, {})
     assert ctx.to_dict() == {"$": ctx.get("$").to_dict(), "value": 1}
     assert tuple(ctx._lifecycle._effects) == initial_effects
     ctx.dispose()
 
 
-@pytest.mark.parametrize("batch", [False, True])
-def test_root_deletion_rejects_inherited_default_registrations(batch: bool) -> None:
+def test_root_deletion_rejects_inherited_default_registrations() -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     child = root.fork(scope=root.scope.fork())
     child.set("value", "local")
     events = []
     child.effect(lambda: lambda: events.append("cleanup"))
     before = child.flatten()
     with pytest.raises(ContextPathError, match="register"):
-        if batch:
-            child.delete_many(["value", ""])
-        else:
-            child.delete("")
+        child.delete("")
     assert child.flatten() == before
     assert events == []
     child.delete("value")
@@ -127,9 +116,9 @@ def test_auto_can_inject_the_root_view() -> None:
         return data.to_dict()
 
     ctx = Context()
-    graph = snapshot.partial(data=auto(Ref("")))
+    graph = snapshot.partial(data=auto(""))
     assert graph(ctx) == {"$": ctx.get("$").to_dict()}
-    remove = ctx.declare({"value": Schema.leaf()})
+    remove = ctx.declare({"value": leaf()})
     ctx.set("value", 3)
     assert graph(ctx) == {"$": ctx.get("$").to_dict(), "value": 3}
     remove()

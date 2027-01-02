@@ -36,14 +36,16 @@ For traversal without a Context, explicitly import `DATA_RULES` from `slyme.tree
 
 ## Context-owned defaults
 
-Root `Context()` installs three register-mode fields from `slyme.context.default`. Each contains its own Compose:
+Root `Context()` installs two data and evaluation fields in register mode from `slyme.context.default`. Each contains its own Compose:
 
-| Ref constant | Path | Contributions |
-| --- | --- | --- |
-| `DATA_TREE_REF` | `$.tree.data.rules` | `TreeRules` for Auto, `eval_tree`, and Node result projection |
-| `EVALUATORS_REF` | `$.eval.handlers` | Exact-type evaluator mappings |
+| Path | Contributions |
+| --- | --- |
+| `$.tree.data.rules` | `TreeRules` for Auto, `eval_tree`, and Node result projection |
+| `$.eval.handlers` | Exact-type evaluator mappings |
 
-These constants are also exported by `slyme.context`. Data rules expand list, tuple, dict, and MappingProxyType; Node and Ref values remain leaves for evaluator dispatch. Inspection rules describe Node and Auto separately, without reconstruction functions.
+Data rules expand list, tuple, dict, and MappingProxyType; Node and path values remain leaves for evaluator dispatch. Inspection rules describe Node and Auto separately, without reconstruction functions.
+
+Inspection rules describe scalars with empty children and use `TreeAux.metadata` for `type_name` and `include_value`. Keep these rules separate from `DATA_RULES`, where strings and other scalars must remain leaves for Auto evaluation.
 
 The `$.tree.data` container currently contains only `rules`; no resolver fields are declared or read by Context operations. Inspection has separate configuration under `$.inspection`; see [Inspection](./inspection.md).
 
@@ -54,7 +56,7 @@ The default compositions use `TreeLayer` and `TypeLayer` from `slyme.context.def
 ```python
 from dataclasses import dataclass
 
-from slyme.context import DATA_TREE_REF, Context
+from slyme.context import Context
 from slyme.tree import TreeAux, TreeHandler, TreeRules, flatten
 
 
@@ -73,47 +75,43 @@ rules = TreeRules(
         ),
     }
 )
-plugin.effect(lambda: ctx.get(DATA_TREE_REF).register(plugin.scope, rules))
+plugin.effect(lambda: ctx.get("$.tree.data.rules").register(plugin.scope, rules))
 
-effective = ctx.get(DATA_TREE_REF).resolve(ctx.scope)
+effective = ctx.get("$.tree.data.rules").resolve(ctx.scope)
 leaves, definition = flatten(Box(1), rules=effective)
 assert leaves == [1]
 assert definition.unflatten([2]) == Box(2)
 
 plugin.dispose()
-assert Box not in ctx.get(DATA_TREE_REF).resolve(ctx.scope).handlers
+assert Box not in ctx.get("$.tree.data.rules").resolve(ctx.scope).handlers
 ctx.dispose()
 ```
 
 ## Scope isolation
 
-Ordinary forks reuse their parent's configuration. A child Scope inherits it through its parent chain. A fork bound to an unrelated `Scope()` sees no default values: install the required Compose objects and contributions explicitly. There is no fallback to `ctx.root`. A separate root `Context()` installs independent defaults.
-
-Install an independent tree composition in an owned, isolated child:
+The root installs one shared Compose per built-in field. Block inheritance on the
+Compose object, not its path, to isolate a child's contributions without replacing
+the provider. A separate root installs its own defaults.
 
 ```python
-from slyme.context import Compose, Context, DATA_TREE_REF, ScopeBinding
-from slyme.context.default import TreeLayer
+from slyme.context import Context, ScopeBinding
 
 ctx = Context()
-child = ctx.derive(bindings={DATA_TREE_REF: ScopeBinding(blocked=True)})
-child.register(
-    DATA_TREE_REF,
-    Compose(
-        factory=lambda _: TreeLayer(),
-        query=TreeLayer.merge,
-    ),
-)
-assert not child.get(DATA_TREE_REF).resolve(child.scope).handlers
+rules = ctx.get("$.tree.data.rules")
+child = ctx.derive()
+rules.bind(child.scope, ScopeBinding(blocked=True))
+assert child.get("$.tree.data.rules") is rules
+assert not rules.resolve(child.scope).handlers
+assert rules.resolve(ctx.scope).handlers
 ctx.dispose()
 ```
 
-An empty composition produces empty rules, not implicit defaults. Node assembly remains Context-independent; execution uses the supplied Context. Graph inspection obtains its configuration through `resolve_inspection_options(ctx)` from `slyme.context.inspection`; Node execution does not read inspection rules.
+An empty composition produces empty rules, not implicit defaults. Node assembly remains Context-independent; execution uses the supplied Context. Pass `ctx.get("$.inspection.tree_rules").resolve(ctx.scope)` as the `rules` argument to `inspect`; Node execution does not read inspection rules.
 
-Schema declaration normalizes nested dicts directly and does not read runtime tree configuration. Configuring a data tree cannot change how Schema interprets declarations.
+The store normalizes declaration dicts directly and does not read runtime tree configuration. Configuring a data tree cannot change how the store interprets declarations.
 
 ## Identity and evaluation
 
-Tree traversal treats each occurrence independently. Reconstruction does not preserve shared container aliases and does not support cycles. Ordinary leaves and evaluator results retain their identities. Context is an opaque leaf during traversal; `Context.flatten()` exposes its visible Ref-to-value mapping, including `$` when visible.
+Tree traversal treats each occurrence independently. Reconstruction does not preserve shared container aliases and does not support cycles. Ordinary leaves and evaluator results retain their identities. Context is an opaque leaf during traversal; `Context.flatten()` exposes its visible path-to-value mapping, including `$` when visible.
 
-Auto uses data rules to find leaves. Ref and Node evaluators match exact types; subclasses need separate contributions to `EVALUATORS_REF`. A Ref reads the current Context. Each child Node runs in an owned child Context with a distinct child Scope, which is disposed before the parent receives its result. All traversed containers are reconstructed, even without evaluatable leaves; evaluator results are not traversed again.
+Auto requires an evaluator for every leaf found by data rules. String path and Node evaluators match exact types; subclasses need separate contributions to `$.eval.handlers`. A path reads the current Context. Each child Node runs in an owned child Context with a distinct child Scope, which is disposed before the parent receives its result. All traversed containers are reconstructed, including empty containers; evaluator results are not traversed again.

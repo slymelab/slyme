@@ -5,7 +5,7 @@
 Node always requires a Context:
 
 ```python
-from slyme.context import Context, Schema, ref
+from slyme.context import Context, leaf
 from slyme.node import node
 
 
@@ -16,9 +16,9 @@ def add(x: int, y: int = 2) -> int:
 
 ctx = Context()
 try:
-    ctx.declare({"input": Schema.leaf(), "total": Schema.leaf()})
+    ctx.declare({"input": leaf(), "total": leaf()})
     ctx.set("input", 3)
-    task = add.auto_partial(x=ref("input")).to(ref("total"))
+    task = add.auto_partial(x="input").to("total")
     assert task(ctx) == 5
     assert ctx.get("total") == 5
     assert add.func(x=3) == 5
@@ -52,10 +52,7 @@ Execution passes Context positionally only when enabled and business parameters
 by keyword. Node's execution Context argument is positional-only, so a business
 keyword named `ctx` can be bound independently. No Context is created implicitly.
 
-Recommended factories are `node`, `auto` and `ref`. `Node` and `Ref` remain
-available for annotations and explicit construction. The Auto marker is internal.
-`field: Ref[int] = ref("count")` supplies the expected type; use annotations rather
-than `ref[int](...)`. `ref` neither declares nor reads a field.
+Use `node` and `auto` to assemble computations. Write Context paths as ordinary strings.
 
 ## Binding and configuration
 
@@ -78,8 +75,7 @@ Auto. Function defaults remain native defaults; only explicit bindings are saved
 
 `task.auto_partial(x=value)` is exactly `task.partial(x=auto(value))`.
 It reevaluates on each invocation. Later partials and call-time overrides replace
-bindings before evaluation, so overridden sources do not run. Strings remain
-literal values; use `ref("path")` to read Context data.
+bindings before evaluation, so overridden sources do not run. `partial(x="a")` passes a literal; `auto_partial(x="a")` reads path `a` at invocation.
 
 `func`, `inject_ctx`, `params`, `result_to` and `metadata` are read-only properties. Params
 and metadata are shallow mapping snapshots taken when the Node is created.
@@ -105,14 +101,14 @@ def summarize(text: str):
     return {"summary": text[:80], "length": len(text)}
 
 
-whole = summarize.to(ref("result"))
-selected = summarize.to({"summary": ref("answer")})
+whole = summarize.to("result")
+selected = summarize.to({"summary": "answer"})
 plain = selected.to(None)
 ```
 
-Declare destinations before execution. Ref leaves store the entire value at their
-selected position, including dicts, lists and None. A single Ref selects the whole
-result. String paths are also accepted. Unselected result fields are ignored;
+Declare destinations before execution. Path leaves store the entire value at their
+selected position, including dicts, lists and None. A single path selects the whole
+result. Unselected result fields are ignored;
 missing selected fields raise rather than silently skip. Tree behavior uses the
 execution Context's data Tree rules.
 
@@ -126,11 +122,12 @@ and an Auto child's resource lifetime is not extended. Use explicit `ctx.registe
 if you need an early disposer.
 
 Selected result paths and destination declarations are all checked before writing.
-Duplicate register targets (including string/Ref aliases) fail before any writes;
+Duplicate register targets fail before any writes;
 duplicate assign targets keep only the last value. `result_to` is a mapping, not an
-interleaved write sequence: Node calls `register_many` first, then `set_many`,
-skipping empty groups. Registration failure withdraws this batch's installations
-and prevents assignments. Assignment failure does not undo successful registrations
+interleaved write sequence: Node calls `ctx.register(path, value)` for each
+registration, then `ctx.set(path, value)` for each assignment. If registration
+fails, Node withdraws this result's registrations in reverse order and skips
+all assignments. Assignment failure does not undo successful registrations
 or already applied assignments; the two groups are not one transaction.
 Repeated registration in the same identity still conflicts. Use explicit Context
 operations when intermediate writes or a particular interleaving are required.
@@ -206,15 +203,15 @@ failures; Node calls preserve those groups. Cancellation also propagates unchang
 
 ## Parameters and Auto
 
-Plain Node and Ref parameters remain objects. Bind `auto(value)` explicitly to
+Plain parameters pass through unchanged. Every Auto leaf needs an exact-type evaluator or `TypeError` is raised before any batch starts. Defaults cover string paths and Nodes; extend them through `$.eval.handlers`. Bind `auto(value)` to
 resolve a Tree of registered evaluator leaves. Each Auto child Node executes in
 an owned derived Context, which is disposed before its value is delivered to the
-parent. Ref reads use the supplied Context. Call a child explicitly when its
+parent. Path reads use the supplied Context. Call a child explicitly when its
 writes or resources must remain visible in that Context.
 
 Defaults are not scanned for Auto. An Auto marker inside an ordinary unmarked
 parameter remains data. Non-Auto containers preserve identity; Auto containers
-are reconstructed according to Tree rules while ordinary leaves and evaluator
+are reconstructed according to Tree rules while evaluator
 results preserve identity. Auto reevaluates on every invocation, including retry
 calls through `wrapped`. Auto uses all-settled evaluation and groups failures;
 it does not expose partial successful results.

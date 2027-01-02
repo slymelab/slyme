@@ -1,6 +1,6 @@
 # Lifecycle
 
-Each Context creates one private `Lifecycle(ctx, dispose_mode=...)` to manage its effects, disposal mode, and disposal state. `ctx.dispose_mode` is a read-only property forwarding to Lifecycle without storing another copy. Context alone stores the parent/child tree; Lifecycle follows its `ctx` to find ancestors and children. Child disposal is registered as an internal parent effect and follows the parent's disposal mode. After all effects finish, including on failure, Lifecycle calls `Context._finalize()` for internal ownership and data cleanup; an application root also detaches its Store from Schema. Lifecycle has no independent parent or finalizer configuration. Register application cleanup with `ctx.effect()` rather than overriding `Context.dispose()`.
+Each Context creates one private `Lifecycle(ctx, dispose_mode=...)` to manage its effects, disposal mode, and disposal state. `ctx.dispose_mode` is a read-only property forwarding to Lifecycle without storing another copy. Context alone stores the parent/child tree; Lifecycle follows its `ctx` to find ancestors and children. Child disposal is registered as an internal parent effect and follows the parent's disposal mode. After all effects finish, including on failure, Lifecycle calls `Context._finalize()` for internal ownership and data cleanup; an application root also disposes its store. Lifecycle has no independent parent or finalizer configuration. Register application cleanup with `ctx.effect()` rather than overriding `Context.dispose()`.
 
 Effect `setup`, `dispose`, and `finalize`, Lifecycle `dispose`, and Context `_finalize` are wrapped with `once` on each instance, shadowing the class methods under the same names. Each instance retains its own result or failure. Finalization only performs internal bookkeeping; application code must call `dispose()` to run owned cleanup first.
 
@@ -10,7 +10,7 @@ Finalization runs even when effect cleanup fails. If finalization also fails, it
 
 `ctx.children` returns a tuple snapshot of direct children in creation order. A child remains attached during asynchronous cleanup and is removed when release finishes, even on failure. Disposed Contexts have no children but retain their original `parent` reference. Scope inheritance is independent of this ownership tree.
 
-Construction registers child ownership before acquiring Scope visibility. Acquisition registers viewers for the entire Scope parent chain before restoring binding data. Restoration and default-installation failures use Context disposal for rollback; Store acquisition does not roll itself back. Each viewer registration must be released exactly once, with repeated Context disposal and finalization handled by their instance-local `once` wrappers.
+Construction registers child ownership before acquiring Scope visibility. Acquisition registers viewers for the entire Scope parent chain before restoring binding data. Restoration and default-installation failures use Context disposal for rollback; the store does not roll back Scope acquisition itself. Each viewer registration must be released exactly once, with repeated Context disposal and finalization handled by their instance-local `once` wrappers.
 
 Slyme uses one live `Node` graph rather than separate definition and execution trees. `@node` returns a directly callable Node; calling it executes its function. `partial(**params)` derives a new Node with merged parameter bindings.
 
@@ -48,17 +48,15 @@ Facets belong to Context instances, not Scope identities. A child receives `None
 ## Build and modify
 
 ```python
-from slyme.context import Context, Schema
+from slyme.context import Context, leaf
 from slyme.node import node, auto, wrap
 
-R = Schema(
-    {
-        "user": {"age": Schema.leaf(), "name": Schema.leaf()},
-        "a": Schema.leaf(),
-        "b": Schema.leaf(),
-        "items": Schema.leaf(),
-    }
-)
+R = {
+    "user": {"age": leaf(), "name": leaf()},
+    "a": leaf(),
+    "b": leaf(),
+    "items": leaf(),
+}
 
 
 @node(inject_ctx=True)
@@ -66,7 +64,7 @@ def process(ctx: Context, /, *, timeout: int = 30, data: list):
     return timeout, data
 
 
-task = process.partial(data=auto([R.resolve("user.age"), R.resolve("user.name")]))
+task = process.partial(data=auto(["user.age", "user.name"]))
 task = task.partial(timeout=60)
 ```
 
@@ -82,9 +80,9 @@ At the start of each Node call, Slyme:
 4. passes static parameter containers directly to the user function;
 5. publishes the result to configured destinations after successful completion, then returns the original result.
 
-Parameter bindings are shallow-snapshotted, not deep-copied. Mutating a non-Auto `list`, `dict`, or other leaf from inside a Node mutates the live parameter and is visible to later calls. Every Auto parameter is traversed and its containers reconstructed according to Tree rules, whether or not they contain evaluatable leaves. Ordinary leaves and evaluator results remain shared.
+Parameter bindings are shallow-snapshotted, not deep-copied. Mutating a non-Auto `list`, `dict`, or other leaf from inside a Node mutates the live parameter and is visible to later calls. Every Auto parameter is traversed and its containers reconstructed according to Tree rules. Every leaf needs an evaluator. Results retain identity.
 
-Use `partial(...)` or call an assembly function again when another independently configurable graph is required. `context.fork()` creates an owned lifetime child and shares `context.scope` by default. Use `context.fork(scope=context.scope.fork())` when that child needs a separate local data layer with live Scope lookup. To materialize `assign` fields into a new root, create it, declare the copied paths, then call `snapshot.set_many(context.get("app").flatten())`; `register` fields require explicit `register()` calls on the new owner. None of these operations copies application values.
+Use `partial(...)` or call an assembly function again when another independently configurable graph is required. `context.fork()` creates an owned lifetime child and shares `context.scope` by default. Use `context.fork(scope=context.scope.fork())` when that child needs a separate local data layer with live Scope lookup. To materialize `assign` fields into a new root, create it, declare the copied paths, then call `snapshot.set(path, value)` for each pair in `context.flatten("app").items()`; `register` fields require explicit `register()` calls on the new owner. None of these operations copies application values.
 
 A Context owns its children and cleanup registered through `effect()`, `register()`, and `declare()`. Its `dispose_mode` selects sequential or batch cleanup of these directly owned items. `dispose()` returns `None` on synchronous completion or an awaitable when cleanup is asynchronous; `await await_result(ctx.dispose())` handles either. Context does not own arbitrary tasks using it: stop and await those tasks before disposal.
 
@@ -121,19 +119,17 @@ from slyme.node import auto, wrap
 
 ctx = Context()
 ctx.declare(R)
-ctx.set_many({R.resolve("a"): 1, R.resolve("b"): 2, R.resolve("items"): [1, 2]})
+ctx.set("a", 1)
+ctx.set("b", 2)
+ctx.set("items", [1, 2])
 
-process.partial(data=auto([R.resolve("a"), R.resolve("b")]))(
-    ctx
-)  # Auto produces the evaluated list [1, 2]
-process.partial(data=auto(R.resolve("items")))(
-    ctx
-)  # data is the list stored in Context
+process.partial(data=auto(["a", "b"]))(ctx)  # Auto produces the evaluated list [1, 2]
+process.partial(data=auto("items"))(ctx)  # data is the list stored in Context
 ```
 
-Auto Ref values are read from `ctx`. Every Auto child Node instead executes with an owned child Context and a distinct child Scope. Child calls and synchronous cleanup run inline; asynchronous results are scheduled concurrently when awaited, retaining input order. Each child disposes its Context in `finally` on success or failure, independently of other siblings. Without caller cancellation, evaluation waits for every child and its cleanup before reporting errors or running the parent function.
+Auto path values are read from `ctx`. Every Auto child Node instead executes with an owned child Context and a distinct child Scope. Child calls and synchronous cleanup run inline; asynchronous results are scheduled concurrently when awaited, retaining input order. Each child disposes its Context in `finally` on success or failure, independently of other siblings. Without caller cancellation, evaluation waits for every child and its cleanup before reporting errors or running the parent function.
 
-Auto attempts every sibling and every evaluator group, even after a synchronous failure. Evaluator groups are independent and may execute concurrently; a Ref lookup failure does not prevent Node evaluation. A child failure or cancellation does not cancel siblings: evaluation waits for all of them. Failures form nested exception groups: the outer group follows evaluator-group order of first appearance, and built-in evaluator groups follow their inputs' order. Only failures are included; each evaluation group's message lists the original failing indices. Partial successful results are not exposed. A child cleanup failure becomes that child's error; if the Node also failed, Python's `finally` semantics retain the Node exception as the cleanup error's `__context__`. Nodes propagate original exceptions and exception groups unchanged. Exception objects returned as ordinary values remain data. A child that never finishes keeps evaluation pending; application code owns timeouts and abort policies.
+Auto attempts every sibling and every evaluator group, even after a synchronous failure. Evaluator groups are independent and may execute concurrently; a path lookup failure does not prevent Node evaluation. A child failure or cancellation does not cancel siblings: evaluation waits for all of them. Failures form nested exception groups: the outer group follows evaluator-group order of first appearance, and built-in evaluator groups follow their inputs' order. Only failures are included; each evaluation group's message lists the original failing indices. Partial successful results are not exposed. A child cleanup failure becomes that child's error; if the Node also failed, Python's `finally` semantics retain the Node exception as the cleanup error's `__context__`. Nodes propagate original exceptions and exception groups unchanged. Exception objects returned as ordinary values remain data. A child that never finishes keeps evaluation pending; application code owns timeouts and abort policies.
 
 Cancelling the outer evaluation Task propagates to its pending children through asyncio, without aggregating partial evaluation results. Each child enters its `finally` cleanup. Cancellation during the cleanup wait can let evaluation exit while Context-owned cleanup continues in the background. A synchronous child runs inline on the event-loop thread and cannot be interrupted while executing. Task cancellation does not guarantee that underlying network, thread, or process work has stopped; application adapters own that behavior.
 

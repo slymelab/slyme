@@ -13,11 +13,11 @@ from slyme.context import (
     Context,
     ContextPathError,
     Identity,
-    Schema,
     Scope,
     ScopeBinding,
+    leaf,
 )
-from slyme.context.store import _MISSING, _ContextBinding
+from slyme.context.store import _MISSING, _ScopedEntry
 from tests.compose_helpers import ValueLayer, collect_values
 
 
@@ -46,12 +46,12 @@ def test_binding_normalizes_equivalent_routes_without_changing_the_write_target(
     assert replace(binding, blocked=True) != binding
 
     scope = Scope()
-    store = _ContextBinding()
+    store = _ScopedEntry()
     compose = Compose(factory=ValueLayer, query=collect_values)
-    for bind in (store.bind, compose.bind):
-        bind(scope, binding)
-        bind(scope, canonical)
-    store.set(scope, "value")
+    for route in (binding, canonical):
+        store.replace_binding(scope, store.binding(scope), route)
+        compose.bind(scope, route)
+    store._write(scope, "value")
     remove = compose.register(scope, "value")
     assert store.get(scope) == "value"
     assert compose.resolve(scope) == ("value",)
@@ -90,15 +90,15 @@ def test_binding_consumes_iterables_only_through_the_first_barrier() -> None:
 
 def test_derive_accepts_iterable_bindings_for_context_and_compose() -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     values = Compose(factory=ValueLayer, query=collect_values)
     local, shared = Identity(), Identity()
-    provider = root.derive(bindings={"value": shared, values: shared})
+    provider = root.derive(bindings={"value": shared})
+    values.bind(provider.scope, shared)
     provider.set("value", "shared")
     provider.effect(lambda: values.register(provider.scope, "shared"))
-    consumer = root.derive(
-        bindings={"value": [local, shared], values: iter((local, shared))},
-    )
+    consumer = root.derive(bindings={"value": [local, shared]})
+    values.bind(consumer.scope, iter((local, shared)))
     assert consumer.get("value") == "shared"
     assert values.resolve(consumer.scope) == ("shared",)
     consumer.set("value", "local")
@@ -115,39 +115,41 @@ def test_derive_accepts_iterable_bindings_for_context_and_compose() -> None:
 
 @pytest.mark.parametrize("restore", [False, True])
 def test_full_binding_retention_after_a_local_write(restore: bool) -> None:
-    store = _ContextBinding()
-    writer, reader = Scope(), Scope()
+    root = Context()
+    root.declare({"field": leaf()})
     local, shared = Identity(), Identity()
     config = ScopeBinding((local, shared))
-    store.bind(writer, ScopeBinding(shared))
-    store.set(writer, "shared")
-    store.bind(reader, config)
-    store.release_scope(reader)
-
-    store.set(reader, "local")
-    assert store._data[local].scopes == {reader}
-    assert store._data[shared].scopes == {writer}
+    writer = root.derive(bindings={"field": shared})
+    writer.set("field", "shared")
+    reader = root.derive(bindings={"field": config})
     if restore:
-        assert store.restore_scope(reader)
-        assert store.restore_scope(reader)
+        scope = reader.scope
+        reader.dispose()
+        reader = root.fork(scope=scope)
     else:
-        store.bind(reader, config)
-        store.bind(reader, config)
-    store.release_scope(writer)
-    store.delete(reader)
-    assert store.get(reader) == "shared"
-    store.release_scope(reader)
-    assert not store._data
+        reader.bind("field", config)
+
+    reader.set("field", "local")
+    writer.dispose()
+    assert reader.get("field") == "local"
+    reader.delete("field")
+    assert reader.get("field") == "shared"
+    reader.dispose()
+    assert not root._store._entry("field")._data
+    root.dispose()
 
 
 def test_context_routes_are_per_path_with_independent_precedence() -> None:
     root = Context()
-    root.declare({"x": Schema.leaf(), "y": Schema.leaf(), "extra": Schema.leaf()})
+    root.declare({"x": leaf(), "y": leaf(), "extra": leaf()})
     a, b, local = Identity(), Identity(), Identity()
     left = root.derive(bindings={"x": a, "y": a})
     right = root.derive(bindings={"x": b, "y": b})
-    left.set_many({"x": "a", "y": "a", "extra": "private"})
-    right.set_many({"x": "b", "y": "b"})
+    left.set("x", "a")
+    left.set("y", "a")
+    left.set("extra", "private")
+    right.set("x", "b")
+    right.set("y", "b")
     child = root.derive(
         bindings={
             "x": ScopeBinding((local, a, b)),
@@ -170,7 +172,7 @@ def test_context_routes_are_per_path_with_independent_precedence() -> None:
     right.delete("x")
     root.set("x", "root")
     assert child.get("x") == "root"
-    root.declare({"later": Schema.leaf()})
+    root.declare({"later": leaf()})
     root.set("later", "inherited")
     assert child.get("later") == "inherited"
     root.dispose()
@@ -178,7 +180,7 @@ def test_context_routes_are_per_path_with_independent_precedence() -> None:
 
 def test_imported_registration_does_not_prevent_a_local_registration() -> None:
     root = Context()
-    root.declare({"service": Schema.leaf(mode="register")})
+    root.declare({"service": leaf(mode="register")})
     shared = Identity()
     provider = root.derive(bindings={"service": shared})
     reader = root.derive(bindings={"service": ScopeBinding((Identity(), shared))})
@@ -202,17 +204,20 @@ def test_imported_registration_does_not_prevent_a_local_registration() -> None:
 @pytest.mark.parametrize("identity_blocked", [False, True])
 def test_barriers_in_lists_agree_between_context_and_compose(identity_blocked) -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     root.set("value", "root")
     values = Compose(factory=ValueLayer, query=collect_values)
     root.effect(lambda: values.register(root.scope, "root"))
     a, b = Identity(blocked=identity_blocked), Identity()
-    left = root.derive(bindings={"value": a, values: a})
-    right = root.derive(bindings={"value": b, values: b})
+    left = root.derive(bindings={"value": a})
+    values.bind(left.scope, a)
+    right = root.derive(bindings={"value": b})
+    values.bind(right.scope, b)
     right.set("value", "b")
     right.effect(lambda: values.register(right.scope, "b"))
     config = ScopeBinding((Identity(), a, b), blocked=True)
-    reader = root.derive(bindings={"value": config, values: config})
+    reader = root.derive(bindings={"value": config})
+    values.bind(reader.scope, config)
     assert reader.get("value", None) == (None if identity_blocked else "b")
     assert values.resolve(reader.scope) == (() if identity_blocked else ("b",))
     left.set("value", "a")
@@ -258,12 +263,11 @@ def test_compose_imports_are_read_fallbacks_and_repeated_identities_are_deduplic
 def test_reordered_binding_replaces_existing_binding() -> None:
     scope = Scope()
     a, b = Identity(), Identity()
-    store = _ContextBinding()
+    store = _ScopedEntry()
     compose = Compose(factory=ValueLayer, query=collect_values)
-    for bind in (store.bind, compose.bind):
-        bind(scope, ScopeBinding((a, b)))
-        bind(scope, ScopeBinding((a, b)))
-        bind(scope, ScopeBinding((b, a)))
+    for route in ((a, b), (a, b), (b, a)):
+        store.replace_binding(scope, store.binding(scope), ScopeBinding(route))
+        compose.bind(scope, ScopeBinding(route))
     assert compose.binding(scope) == store.binding(scope) == ScopeBinding((b, a))
     store.clear()
 
@@ -273,7 +277,7 @@ def test_imports_after_a_blocked_identity_do_not_retain_unreachable_data() -> No
         pass
 
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     blocked, unreachable = Identity(blocked=True), Identity()
     writer = root.derive(bindings={"value": unreachable})
     value = Payload()
@@ -294,7 +298,7 @@ def test_restoring_a_scope_restores_all_imports_without_reviving_expired_values(
     None
 ):
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     a, b = Identity(), Identity()
     writer = root.derive(bindings={"value": b})
     reader = root.derive(bindings={"value": ScopeBinding((a, b, b))})
@@ -305,7 +309,7 @@ def test_restoring_a_scope_restores_all_imports_without_reviving_expired_values(
     writer.dispose()
     assert restored.get("value") == "current"
     restored.dispose()
-    binding = root._store._data[root.resolve_entry("value")]
+    binding = root._store._entry("value")
     assert not binding._data
     reopened = root.fork(scope=saved)
     assert not reopened.exists("value")
@@ -315,7 +319,7 @@ def test_restoring_a_scope_restores_all_imports_without_reviving_expired_values(
 
 def test_wide_shared_routes_release_all_slots_and_scope_references() -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     identities = tuple(Identity() for _ in range(128))
     binding = None
     scope_refs = []
@@ -325,14 +329,14 @@ def test_wide_shared_routes_release_all_slots_and_scope_references() -> None:
             for _ in range(100)
         ]
         scope_refs.extend(weakref.ref(reader.scope) for reader in readers)
-        binding = root._store._data[root.resolve_entry("value")]
+        binding = root._store._entry("value")
         assert len(binding._data) == 228
         for reader in readers:
             reader.dispose()
         del reader, readers
         assert not binding._data
     gc.collect()
-    assert all(ref() is None for ref in scope_refs)
+    assert all(path() is None for path in scope_refs)
     root.dispose()
 
 
@@ -348,22 +352,22 @@ def test_routes_match_reference_order_after_mutations(
     routes, barriers, blocked, present
 ) -> None:
     identities = tuple(Identity(blocked=i in blocked) for i in range(8))
-    store = _ContextBinding()
+    store = _ScopedEntry()
     compose = Compose(factory=ValueLayer, query=collect_values)
     owners = [Scope() for _ in identities]
     removers = {}
     for i, owner in enumerate(owners):
         config = ScopeBinding((identities[i],))
-        store.bind(owner, config)
+        store.replace_binding(owner, None, config)
         compose.bind(owner, config)
         if i in present:
-            store.set(owner, i)
+            store._write(owner, i)
             removers[i] = compose.register(owner, i)
     scope = None
     for route, barrier in reversed(list(zip(routes, barriers, strict=True))):
         scope = Scope(parent=scope)
         config = ScopeBinding(tuple(identities[i] for i in route), blocked=barrier)
-        store.bind(scope, config)
+        store.replace_binding(scope, None, config)
         compose.bind(scope, config)
     assert scope is not None
 
@@ -390,6 +394,6 @@ def test_routes_match_reference_order_after_mutations(
         )
         if i in removers:
             removers[i]()
-            store.delete(owners[i])
+            store._delete(owners[i])
             present.remove(i)
     store.clear()

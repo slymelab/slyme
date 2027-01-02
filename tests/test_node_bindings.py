@@ -5,12 +5,13 @@ from typing import Any
 
 import pytest
 
-from slyme.context import Context, Schema
-from slyme.context.default import INSPECTION_TREE_RULES_REF
+from slyme.context import Context, leaf
 from slyme.execution import await_result
 from slyme.node import Node, auto, node, wrap
-from slyme.tree import get_element, iter_with_key_path
+from slyme.node.inspection import NODE_INSPECTION_TREE_RULES
+from slyme.tree import TreeRules, get_element, iter_with_key_path
 from slyme.tree import iter as iter_leaves
+from slyme.tree.common import DATA_RULES
 
 
 def test_bindings_are_explicit_and_defaults_belong_to_the_function() -> None:
@@ -79,9 +80,9 @@ def test_call_overrides_bindings_before_auto_evaluation() -> None:
     original = {"left": 1}
     instance = base.partial(value=binding, options=original)
     ctx = Context()
-    ctx.declare(Schema({"value": Schema.leaf()}))
+    ctx.declare({"value": leaf()})
     initial_effects = tuple(ctx._lifecycle._effects)
-    ctx.set_many({"value": 4})
+    ctx.set("value", 4)
     runtime = (ctx,)
     replacement = {"right": 2}
     assert instance(*runtime, value=9, options=replacement) == (
@@ -89,7 +90,7 @@ def test_call_overrides_bindings_before_auto_evaluation() -> None:
         {"options": replacement},
     )
     assert calls == []
-    assert instance(*runtime, value=auto(ctx.resolve("value")))[0] == 4
+    assert instance(*runtime, value=auto("value"))[0] == 4
     assert calls == []
     assert instance(*runtime, value=None)[0] is None
     assert instance(*runtime)[0] == 3
@@ -239,22 +240,21 @@ def test_inspection_follows_explicit_bindings_and_auto_trees() -> None:
     def value(ctx, /, default=42, **kwargs):
         return kwargs
 
-    schema = Schema({"input": Schema.leaf()})
-    ref = schema.resolve("input")
-    instance = value.partial(dynamic=auto({"value": ref}), extra="raw")
-    ctx = Context()
-    rules = ctx.get(INSPECTION_TREE_RULES_REF).resolve(ctx.scope)
+    path = "input"
+    instance = value.partial(dynamic=auto({"value": path}), extra="raw")
+    # Traverse Node fields while keeping ordinary data (including strings) as leaves.
+    rules = TreeRules.merge((NODE_INSPECTION_TREE_RULES, DATA_RULES))
     paths_and_leaves = list(iter_with_key_path(instance, rules=rules))
     assert [leaf for _, leaf in paths_and_leaves] == [
         instance.func,
-        ref.path,
+        path,
         "raw",
         True,
         None,
     ]
     assert [get_element(instance, path) for path, _ in paths_and_leaves] == [
         instance.func,
-        ref.path,
+        path,
         "raw",
         True,
         None,
@@ -262,10 +262,9 @@ def test_inspection_follows_explicit_bindings_and_auto_trees() -> None:
     derived = instance.partial(extra="updated")
     assert list(iter_leaves(derived, rules=rules)) == [
         instance.func,
-        ref.path,
+        path,
         "updated",
         True,
         None,
     ]
     assert instance.get("extra") == "raw"
-    ctx.dispose()

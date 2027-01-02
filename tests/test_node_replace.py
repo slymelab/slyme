@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from slyme.context import Context, Metadata, Ref, Schema, ref
+from slyme.context import Context, Metadata, leaf
 from slyme.execution import await_result
 from slyme.node import auto, node, wrap
 
@@ -90,13 +90,13 @@ def test_public_configuration_is_read_only():
 
 
 async def test_replace_and_factories_keep_auto_lazy_across_async_calls():
-    value_ref: Ref[int] = ref("value")
+    value_path: str = "value"
     calls = []
 
     @node(inject_ctx=True)
     async def source(ctx):
         await asyncio.sleep(0)
-        calls.append(ctx.get(value_ref))
+        calls.append(ctx.get(value_path))
         return calls[-1]
 
     @node(inject_ctx=True)
@@ -105,13 +105,13 @@ async def test_replace_and_factories_keep_auto_lazy_across_async_calls():
 
     marked = auto(source)
     original = read.partial(value=marked)
-    derived = original.replace(params={"value": auto(value_ref)})
+    derived = original.replace(params={"value": auto(value_path)})
     assert marked.value is source
-    assert isinstance(value_ref, Ref) and value_ref.parts == ("value",)
+    assert value_path == "value"
     assert not calls
     ctx = Context()
-    ctx.declare({"value": Schema.leaf()})
-    ctx.set(value_ref, 4)
+    ctx.declare({"value": leaf()})
+    ctx.set(value_path, 4)
     try:
         assert derived(ctx) == 4
         assert not calls

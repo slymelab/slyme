@@ -6,9 +6,8 @@ from typing import Any
 
 import pytest
 
-from slyme.context import Context, Ref, Schema
+from slyme.context import Context, leaf
 from slyme.context.core import ContextPathError
-from slyme.context.default import DATA_TREE_REF, EVALUATORS_REF
 from slyme.execution import await_result
 from slyme.node import Node, auto, eval_tree, node, wrap
 from slyme.node.eval import node_evaluator
@@ -27,12 +26,12 @@ def test_same_evaluator_batches_leaves_registered_under_multiple_types(
 
     ctx = Context()
     ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(
-            ctx.scope, {int: evaluate, str: evaluate}
+        lambda: ctx.get("$.eval.handlers").register(
+            ctx.scope, {int: evaluate, float: evaluate}
         )
     )
-    assert eval_tree(ctx, [1, "a", 2]) == ["1", "a", "2"]
-    assert calls == [[1, "a", 2]]
+    assert eval_tree(ctx, [1, 1.5, 2]) == ["1", "1.5", "2"]
+    assert calls == [[1, 1.5, 2]]
     ctx.dispose()
 
 
@@ -70,7 +69,7 @@ def test_auto_async_result_can_be_created_before_starting_event_loop(
 
 async def test_concurrent_evaluations_keep_results_and_children_separate() -> None:
     root = Context()
-    root.declare({"value": Schema.leaf()})
+    root.declare({"value": leaf()})
     contexts = [root.fork(scope=root.scope.fork()) for _ in range(2)]
     started = [asyncio.Event(), asyncio.Event()]
 
@@ -84,7 +83,7 @@ async def test_concurrent_evaluations_keep_results_and_children_separate() -> No
         ctx.set("value", index * 10)
     owned = [tuple(ctx._lifecycle._effects) for ctx in contexts]
     pending = [
-        await_result(eval_tree(ctx, [ctx.resolve("value"), read.partial(index=index)]))
+        await_result(eval_tree(ctx, ["value", read.partial(index=index)]))
         for index, ctx in enumerate(contexts)
     ]
     assert await asyncio.wait_for(asyncio.gather(*pending), timeout=1) == [
@@ -121,26 +120,26 @@ async def test_evaluator_groups_run_concurrently_and_settle_before_reporting(
 
     ctx = Context()
     ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(
-            ctx.scope, {int: integers, str: strings}
+        lambda: ctx.get("$.eval.handlers").register(
+            ctx.scope, {int: integers, bytes: strings}
         )
     )
-    pending = await_result(eval_tree(ctx, [1, "a", 2, "b"]))
+    pending = await_result(eval_tree(ctx, [1, b"a", 2, b"b"]))
     if fail:
         with pytest.raises(BaseExceptionGroup) as caught:
             await asyncio.wait_for(pending, timeout=1)
         assert caught.value.exceptions == tuple(failures)
     else:
-        assert await asyncio.wait_for(pending, timeout=1) == [2, "A", 3, "B"]
+        assert await asyncio.wait_for(pending, timeout=1) == [2, b"A", 3, b"B"]
     assert sorted(finished) == [0, 1]
     ctx.dispose()
 
 
 @pytest.mark.parametrize("target", ["node", "layer", "eval_tree"])
 async def test_auto_collects_ref_and_node_errors_across_groups(target: str) -> None:
-    schema = Schema({"first": Schema.leaf(), "second": Schema.leaf()})
+    declaration = {"first": leaf(), "second": leaf()}
     ctx = Context()
-    ctx.declare(schema)
+    ctx.declare(declaration)
     initial_effects = tuple(ctx._lifecycle._effects)
     visited = []
     failure = ValueError("child failed")
@@ -161,7 +160,7 @@ async def test_auto_collects_ref_and_node_errors_across_groups(target: str) -> N
         visited.append("layer")
         return values
 
-    values = [schema.resolve("first"), schema.resolve("second"), child.partial()]
+    values = ["first", "second", child.partial()]
     if target == "node":
         call = parent.partial(values=auto(values))
     elif target == "layer":
@@ -498,7 +497,7 @@ def test_auto_custom_values_require_explicit_evaluator_registration() -> None:
             self.value = value
 
     ctx = Context()
-    ctx.declare({"value": Schema.leaf()})
+    ctx.declare({"value": leaf()})
     ctx.set("value", 7)
     custom = CustomValue(3)
 
@@ -506,54 +505,55 @@ def test_auto_custom_values_require_explicit_evaluator_registration() -> None:
     def collect(ctx, *, values):
         return values
 
-    graph = collect.partial(values=auto([Ref("value"), custom]))
-    assert graph(ctx) == [7, custom]
+    graph = collect.partial(values=auto(["value", custom]))
+    with pytest.raises(TypeError, match="CustomValue"):
+        graph(ctx)
     remove = ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(
+        lambda: ctx.get("$.eval.handlers").register(
             ctx.scope,
             {CustomValue: lambda ctx, values: [item.value for item in values]},
         )
     )
     assert graph(ctx) == [7, 3]
     remove()
-    assert graph(ctx) == [7, custom]
+    with pytest.raises(TypeError, match="CustomValue"):
+        graph(ctx)
     ctx.dispose()
 
 
 def test_auto_subclasses_require_explicit_evaluator_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class CustomRef(Ref[int]):
+    class CustomPath(str):
         pass
 
     class CustomNode(Node[..., int]):
         pass
 
     ctx = Context()
-    evaluators = ctx.get(EVALUATORS_REF)
+    evaluators = ctx.get("$.eval.handlers")
     defaults = evaluators.resolve(ctx.scope)
-    ctx.declare(Schema({"value": Schema.leaf()}))
-    ctx.set_many({"value": 7})
-    custom_ref = CustomRef("value")
+    ctx.declare({"value": leaf()})
+    ctx.set("value", 7)
+    custom_path = CustomPath("value")
     custom_node = CustomNode(func=lambda: 3, params={})
 
     @node(inject_ctx=True)
     def collect(ctx: Context, /, *, values: list[Any]) -> list[Any]:
         return values
 
-    graph = collect.partial(values=auto([Ref("value"), custom_ref, custom_node]))
-    result = graph(ctx)
-    assert result[0] == 7
-    assert result[1] is custom_ref and result[2] is custom_node
+    graph = collect.partial(values=auto(["value", custom_path, custom_node]))
+    with pytest.raises(TypeError, match="CustomPath"):
+        graph(ctx)
     remove = ctx.effect(
         lambda: evaluators.register(
-            ctx.scope, {CustomRef: defaults[Ref], CustomNode: defaults[Node]}
+            ctx.scope, {CustomPath: defaults[str], CustomNode: defaults[Node]}
         )
     )
     assert graph(ctx) == [7, 7, 3]
     remove()
-    result = graph(ctx)
-    assert result[1] is custom_ref and result[2] is custom_node
+    with pytest.raises(TypeError, match="CustomNode"):
+        eval_tree(ctx, custom_node)
     ctx.dispose()
 
 
@@ -562,29 +562,36 @@ def test_integer_evaluator_does_not_evaluate_booleans(
 ) -> None:
     ctx = Context()
     ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(
+        lambda: ctx.get("$.eval.handlers").register(
             ctx.scope, {int: lambda _ctx, values: [value + 1 for value in values]}
         )
     )
-    result = eval_tree(ctx, [1, True])
-    assert result[0] == 2 and result[1] is True
+    assert eval_tree(ctx, [1]) == [2]
+    with pytest.raises(TypeError, match="bool"):
+        eval_tree(ctx, [1, True])
     ctx.dispose()
 
 
 @pytest.mark.parametrize("target", ["node", "layer", "eval_tree"])
 @pytest.mark.parametrize("dynamic", [False, True])
-async def test_auto_reconstructs_containers_and_preserves_ordinary_leaves(
+async def test_auto_reconstructs_containers_and_preserves_evaluator_results(
     target: str, dynamic: bool
 ) -> None:
-    schema = Schema({"value": Schema.leaf()})
+    declaration = {"value": leaf()}
     ctx = Context()
-    ctx.declare(schema)
-    ctx.set_many({"value": 7})
+    ctx.declare(declaration)
+    ctx.set("value", 7)
     marker = object()
+    ctx.effect(
+        lambda: ctx.get("$.eval.handlers").register(
+            ctx.scope,
+            {object: lambda ctx, values: values, int: lambda ctx, values: values},
+        )
+    )
     payload = {
         "plain": [{"marker": marker}, [], {}],
         "tuple": ([1, 2],),
-        "value": schema.resolve("value") if dynamic else 7,
+        "value": "value" if dynamic else 7,
     }
 
     @node(inject_ctx=True)
@@ -637,7 +644,9 @@ async def test_auto_and_non_auto_parameters_have_binding_driven_identity(
 
     ctx = Context()
     marker = object()
-    payload = [marker]
+    ctx.declare({"marker": leaf()})
+    ctx.set("marker", marker)
+    payload = ["marker"]
     factory = async_identity if asynchronous else identity
     evaluated, raw = await await_result(
         factory.partial(evaluated=auto(payload), raw=payload)(ctx)
@@ -646,7 +655,7 @@ async def test_auto_and_non_auto_parameters_have_binding_driven_identity(
     assert evaluated[0] is marker
     assert raw is payload
     evaluated, raw = await await_result(
-        factory.partial(evaluated=auto(marker), raw=marker)(ctx)
+        factory.partial(evaluated=auto("marker"), raw=marker)(ctx)
     )
     assert evaluated is raw is marker
     ctx.dispose()
@@ -682,14 +691,16 @@ def test_auto_flattens_custom_container_once_and_keeps_parameter_bindings(
         return (value, other)
 
     marker = object()
-    box = Box(marker)
+    box = Box("marker")
     if "node" == "node":
         element = graph = identity.partial(value=auto(box), other=1)
     else:
         element = capture.partial(value=auto(box), other=1)
         graph = wrap(element, identity.partial(value=auto(None), other=0))
     ctx = Context()
-    ctx.effect(lambda: ctx.get(DATA_TREE_REF).register(ctx.scope, rules))
+    ctx.declare({"marker": leaf()})
+    ctx.set("marker", marker)
+    ctx.effect(lambda: ctx.get("$.tree.data.rules").register(ctx.scope, rules))
     (result, other) = graph(ctx)
     assert calls == 1
     assert result is not box
@@ -701,8 +712,8 @@ def test_auto_flattens_custom_container_once_and_keeps_parameter_bindings(
 
 
 def test_layer_reentry_evaluates_current_auto_container_each_time() -> None:
-    schema = Schema({"value": Schema.leaf()})
-    payload = [1]
+    declaration = {"value": leaf()}
+    payload = [node(lambda: 1)]
 
     @node(inject_ctx=True)
     def read(ctx: Context, /, *, values: list[int]) -> list[int]:
@@ -711,13 +722,13 @@ def test_layer_reentry_evaluates_current_auto_container_each_time() -> None:
     @node(inject_ctx=True)
     def repeat(ctx: Context, /, *, wrapped: Node) -> Any:
         first = wrapped(ctx)
-        payload.append(schema.resolve("value"))
+        payload.append("value")
         ctx.set("value", 3)
         return (first, wrapped(ctx))
 
     ctx = Context()
-    ctx.declare(schema)
-    ctx.set_many({"value": 2})
+    ctx.declare(declaration)
+    ctx.set("value", 2)
     graph = wrap(repeat.partial(), read.partial(values=auto(payload)))
     assert graph(ctx) == ([1], [1, 3])
     assert graph(ctx) == ([1, 3], [1, 3, 3])
@@ -744,6 +755,35 @@ def test_short_circuiting_layer_does_not_traverse_auto_parameters(
         return 12
 
     ctx = Context()
-    ctx.effect(lambda: ctx.get(DATA_TREE_REF).register(ctx.scope, rules))
+    ctx.effect(lambda: ctx.get("$.tree.data.rules").register(ctx.scope, rules))
     assert wrap(stop.partial(), identity.partial(value=auto(Box())))(ctx) == 12
     ctx.dispose()
+
+
+@pytest.mark.parametrize("invalid", [1, False, None, object()])
+def test_auto_preflights_all_evaluator_types_before_starting_children(invalid):
+    root = Context()
+    calls = []
+    child = node(lambda: calls.append("started"))
+    graph = node(lambda first, second: None).auto_partial(
+        first=child, second={"nested": [invalid]}
+    )
+    with pytest.raises(TypeError, match="No evaluator registered.*index 1"):
+        graph(root)
+    assert calls == []
+    assert not root.children
+    root.dispose()
+
+
+def test_auto_strings_are_paths_only_in_expression_positions():
+    root = Context()
+    root.declare({"first": leaf(), "second": leaf()})
+    root.set("first", "second")
+    root.set("second", 42)
+    echo = node(lambda value: value)
+    assert echo.partial(value="first")(root) == "first"
+    assert echo.auto_partial(value="first")(root) == "second"
+    assert eval_tree(root, {"first": ["first", node(lambda: "first")]}) == {
+        "first": ["second", "first"]
+    }
+    root.dispose()

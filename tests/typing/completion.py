@@ -7,10 +7,10 @@ from typing import Any, Literal
 
 from typing_extensions import assert_type
 
-from slyme.context import Context, Metadata, Ref
+from slyme.context import Context, Metadata
 from slyme.execution import FlatExec, await_result, continuation
 from slyme.node import AnyNode, Node, auto, node, wrap
-from slyme.node.eval import node_evaluator, ref_evaluator
+from slyme.node.eval import node_evaluator, path_evaluator
 
 
 def direct(*runtime: Any, **kwargs: Any) -> int:
@@ -140,7 +140,7 @@ async def check_types(ctx: Context) -> None:
     assert_type(immediate.func, Callable[[Context], int | Awaitable[int]])
     assert_type(asynchronous.func, Callable[[Context], int | Awaitable[int]])
     assert_type(
-        ref_evaluator(ctx, [Ref[int]("value")]),
+        path_evaluator(ctx, ["value"]),
         Sequence[Any] | Awaitable[Sequence[Any]],
     )
     assert_type(
@@ -179,7 +179,7 @@ async def check_types(ctx: Context) -> None:
     assert_type(ctx.dispose.flat_start(), FlatExec[None])
     assert_type(Context[object].dispose.flat_call(ctx), FlatExec[None])
     assert_type(immediate.__call__.flat_call(ctx), FlatExec[int])
-    assert_type(ref_evaluator.flat_call(ctx, []), FlatExec[Sequence[Any]])
+    assert_type(path_evaluator.flat_call(ctx, []), FlatExec[Sequence[Any]])
     assert_type(node_evaluator.flat_call(ctx, []), FlatExec[Sequence[Any]])
 
     assert_type(await await_result(ctx.dispose()), None)

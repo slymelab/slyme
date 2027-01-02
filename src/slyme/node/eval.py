@@ -8,8 +8,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from inspect import isawaitable
 from typing import Any, TypeVar, cast
 
-from slyme.context import Context, Ref
-from slyme.context.default import DATA_TREE_REF, EVALUATORS_REF
+from slyme.context import Context
 from slyme.execution import Continuation, FlatExec, continuation
 from slyme.tree import flatten
 from slyme.utils.exception import exception_group
@@ -103,23 +102,28 @@ def _evaluate_group(
 def eval_tree(ctx: Context, tree: Any) -> Generator[Any, Any, Any]:
     """Evaluate registered leaves and reconstruct every Tree container.
 
-    Ordinary leaves and evaluator results retain their identities. Results are
+    Every leaf must have an evaluator before any batch starts. Results are
     not recursively evaluated. Return an awaitable only for asynchronous work.
     Evaluators match the exact leaf type; subclasses require registration.
     Evaluator groups are independent batches and may execute concurrently.
     Effective tree rules and evaluator mappings are captured before traversal.
     """
-    rules = ctx.get(DATA_TREE_REF).resolve(ctx.scope)
-    evaluators = ctx.get(EVALUATORS_REF).resolve(ctx.scope)
+    rules = ctx.get("$.tree.data.rules").resolve(ctx.scope)
+    evaluators = ctx.get("$.eval.handlers").resolve(ctx.scope)
     leaves, tree_def = flatten(tree, rules=rules)
     eval_groups: dict[BatchEvaluatorFunc, tuple[list[int], list[Any]]] = {}
     for i, leaf in enumerate(leaves):
-        if (evaluator := evaluators.get(type(leaf))) is not None:
-            if evaluator not in eval_groups:
-                eval_groups[evaluator] = ([], [])
-            indices, values = eval_groups[evaluator]
-            indices.append(i)
-            values.append(leaf)
+        evaluator = evaluators.get(type(leaf))
+        if evaluator is None:
+            raise TypeError(
+                f"No evaluator registered for leaf type {type(leaf).__qualname__} "
+                f"at input index {i}."
+            )
+        if evaluator not in eval_groups:
+            eval_groups[evaluator] = ([], [])
+        indices, values = eval_groups[evaluator]
+        indices.append(i)
+        values.append(leaf)
     batches = list(eval_groups.items())
 
     evaluation: Generator[Any, Any, list[None]] = _batch(
@@ -130,13 +134,13 @@ def eval_tree(ctx: Context, tree: Any) -> Generator[Any, Any, Any]:
 
 
 # --- Evaluator Implementations ---
-# Ref
+# Context paths
 @continuation
-def ref_evaluator(
-    ctx: Context, refs: Sequence[Ref[Any]]
+def path_evaluator(
+    ctx: Context, paths: Sequence[str]
 ) -> Generator[Any, Any, Sequence[Any]]:
-    """Read and await stored values, which may change the Ref's value type."""
-    return (yield FlatExec(_batch(refs, ctx.get)))
+    """Read paths and await stored values."""
+    return (yield FlatExec(_batch(paths, ctx.get)))
 
 
 def _evaluate_node(ctx: Context, node: AnyNode[_T]) -> Generator[Any, Any, _T]:

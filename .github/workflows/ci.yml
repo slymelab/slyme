@@ -103,17 +103,16 @@ jobs:
           .venv-smoke/bin/python - <<'PY'
           import asyncio
           import slyme
-          from slyme.context import Compose, Context, Schema
+          from slyme.context import Compose, Context, leaf
           from slyme.node import node
           from slyme.execution import await_result, run
           from slyme.utils.exception import ExceptionGroup, exception_group
 
-          schema = Schema({"value": Schema.leaf()})
-          ref = schema.resolve("value")
           ctx = Context()
-          ctx.declare(schema)
-          ctx.set(ref, 1)
-          assert ctx.flatten()[ref] == 1
+          ctx.declare({"value": leaf()})
+          ctx.set("value", 1)
+          assert ctx.flatten()["value"] == 1
+          assert ctx.entry_def("value") is ctx.entry_defs["value"]
 
           class ValueLayer(dict):
               def register(self, registration, /, value):
@@ -134,7 +133,7 @@ jobs:
 
           @node(inject_ctx=True)
           async def value(ctx):
-              return ctx.get(ref)
+              return ctx.get("value")
 
           def evaluate():
               return (yield asyncio.gather(value(ctx), value(ctx)))

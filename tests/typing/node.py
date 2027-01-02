@@ -7,7 +7,7 @@ from typing import Any, ParamSpec, TypeVar
 
 from typing_extensions import assert_type
 
-from slyme.context import Context, Ref, ref
+from slyme.context import Context
 from slyme.execution import FlatExec, await_result, continuation
 from slyme.node import AnyNode, Node, auto, node, wrap
 
@@ -57,8 +57,8 @@ def check(ctx: Context) -> None:
     # Binding kwargs and execution overrides remain dynamic; .func is precise.
     render.partial()
     render.partial("hello")  # type: ignore[call-arg]
-    instance = instance.partial(text=auto(Ref[str]("text")))
-    inferred = instance.auto_partial(text=ref("text"))
+    instance = instance.partial(text=auto("text"))
+    inferred = instance.auto_partial(text="text")
     assert_type(inferred.func(text="hello"), str | Awaitable[str])
     assert_type(inferred(ctx), str | Awaitable[str])
     inferred.func(text=1)  # type: ignore[arg-type]
@@ -85,7 +85,7 @@ def check(ctx: Context) -> None:
     assert_type(erased(ctx, arbitrary=1), str | Awaitable[str])
     collection: list[AnyNode] = [instance, flat]
     assert_type(collection[0](ctx), Any | Awaitable[Any])
-    assert_type(auto(Ref[str]("text")).value, Ref[str])
+    assert_type(auto("text").value, str)
     assert_type(auto(instance).value.func(text="hello"), str | Awaitable[str])
 
 
@@ -147,10 +147,10 @@ def check_forwarding(ctx: Context) -> None:
 
 
 def check_factories_and_replacements(ctx: Context) -> None:
-    reference: Ref[str] = ref("text")
-    assert_type(reference, Ref[str])
-    assert_type(ref("untyped"), Ref[Any])
-    assert_type(auto(reference).value, Ref[str])
+    reference: str = "text"
+    assert_type(reference, str)
+
+    assert_type(auto(reference).value, str)
     derived = render.replace(params={"text": auto(reference)}, metadata=None).to(
         reference
     )

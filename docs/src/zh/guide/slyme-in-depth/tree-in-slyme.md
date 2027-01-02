@@ -36,14 +36,16 @@ Tree 的内置数据类使用 slots，不提供实例字典或弱引用支持。
 
 ## Context 持有的默认配置
 
-根 `Context()` 从 `slyme.context.default` 安装三个 register 模式字段，每个字段持有独立的 Compose：
+根 `Context()` 从 `slyme.context.default` 安装两个用于数据和求值的 register 模式字段，每个字段持有独立的 Compose：
 
-| Ref 常量 | 路径 | contribution |
-| --- | --- | --- |
-| `DATA_TREE_REF` | `$.tree.data.rules` | 用于 Auto、`eval_tree` 和 Node 返回值投影的 `TreeRules` |
-| `EVALUATORS_REF` | `$.eval.handlers` | 精确类型 evaluator 映射 |
+| 路径 | contribution |
+| --- | --- |
+| `$.tree.data.rules` | 用于 Auto、`eval_tree` 和 Node 返回值投影的 `TreeRules` |
+| `$.eval.handlers` | 精确类型 evaluator 映射 |
 
-这些常量也由 `slyme.context` 导出。Data 规则展开 list、tuple、dict 和 MappingProxyType；Node 与 Ref 保持为叶子，由 evaluator 分派处理。自省规则独立描述 Node 和 Auto，不提供重建函数。
+Data 规则展开 list、tuple、dict 和 MappingProxyType；Node 与路径保持为叶子，由 evaluator 分派处理。自省规则独立描述 Node 和 Auto，不提供重建函数。
+
+自省规则用空子项描述标量，并通过 `TreeAux.metadata` 提供 `type_name` 和 `include_value`。不要把这套规则用于数据遍历：`DATA_RULES` 将字符串等标量保留为叶子，以便 Auto 求值。
 
 `$.tree.data` 容器目前只有 `rules`；Context 操作不声明也不读取 resolver 字段。自省使用独立的 `$.inspection` 配置，详见[自省](./inspection.md)。
 
@@ -54,7 +56,7 @@ Tree 的内置数据类使用 slots，不提供实例字典或弱引用支持。
 ```python
 from dataclasses import dataclass
 
-from slyme.context import DATA_TREE_REF, Context
+from slyme.context import Context
 from slyme.tree import TreeAux, TreeHandler, TreeRules, flatten
 
 
@@ -73,47 +75,41 @@ rules = TreeRules(
         ),
     }
 )
-plugin.effect(lambda: ctx.get(DATA_TREE_REF).register(plugin.scope, rules))
+plugin.effect(lambda: ctx.get("$.tree.data.rules").register(plugin.scope, rules))
 
-effective = ctx.get(DATA_TREE_REF).resolve(ctx.scope)
+effective = ctx.get("$.tree.data.rules").resolve(ctx.scope)
 leaves, definition = flatten(Box(1), rules=effective)
 assert leaves == [1]
 assert definition.unflatten([2]) == Box(2)
 
 plugin.dispose()
-assert Box not in ctx.get(DATA_TREE_REF).resolve(ctx.scope).handlers
+assert Box not in ctx.get("$.tree.data.rules").resolve(ctx.scope).handlers
 ctx.dispose()
 ```
 
 ## Scope 隔离
 
-普通 fork 复用父级配置，子 Scope 沿单父链继承。绑定到无关 `Scope()` 的 fork 看不到默认值，必须显式安装需要的 Compose 和 contribution；框架不会回退到 `ctx.root`。独立创建的根 `Context()` 会安装自己的默认配置。
-
-在由父级管理、阻断继承的子 Context 中安装独立规则组合：
+根 Context 为每个内置字段安装一个共享 Compose。要隔离子级贡献，请阻断 Compose 对象本身的继承，不要绑定路径或替换实例。独立的根拥有自己的默认配置。
 
 ```python
-from slyme.context import Compose, Context, DATA_TREE_REF, ScopeBinding
-from slyme.context.default import TreeLayer
+from slyme.context import Context, ScopeBinding
 
 ctx = Context()
-child = ctx.derive(bindings={DATA_TREE_REF: ScopeBinding(blocked=True)})
-child.register(
-    DATA_TREE_REF,
-    Compose(
-        factory=lambda _: TreeLayer(),
-        query=TreeLayer.merge,
-    ),
-)
-assert not child.get(DATA_TREE_REF).resolve(child.scope).handlers
+rules = ctx.get("$.tree.data.rules")
+child = ctx.derive()
+rules.bind(child.scope, ScopeBinding(blocked=True))
+assert child.get("$.tree.data.rules") is rules
+assert not rules.resolve(child.scope).handlers
+assert rules.resolve(ctx.scope).handlers
 ctx.dispose()
 ```
 
-空组合返回空规则，不隐式补充默认值。Node 的组装不依赖 Context，执行时使用传入的 Context；图自省通过 `slyme.context.inspection.resolve_inspection_options(ctx)` 获取配置；Node 执行不读取自省规则。
+空组合返回空规则，不隐式补充默认值。Node 的组装不依赖 Context，执行时使用传入的 Context；自省时将 `ctx.get("$.inspection.tree_rules").resolve(ctx.scope)` 作为 `rules` 传给 `inspect`；Node 执行不读取自省规则。
 
-Schema 声明直接归一化嵌套 dict，不读取运行时 Tree 配置。修改 data tree 规则不会改变 Schema 对声明的解释方式。
+声明路径时，存储区直接归一化嵌套 dict，不读取运行时 Tree 配置。修改 data tree 规则不会改变存储区对声明的解释方式。
 
 ## 对象身份与求值
 
-Tree 按每次出现的位置分别遍历，不保持重建后容器的共享引用，也不支持环。普通 leaf 和 evaluator 返回值保持对象身份。Context 在遍历中是不透明 leaf；`Context.flatten()` 返回其可见 Ref 到值的映射，包含可见的 `$`。
+Tree 按每次出现的位置分别遍历，不保持重建后容器的共享引用，也不支持环。普通 leaf 和 evaluator 返回值保持对象身份。Context 在遍历中是不透明 leaf；`Context.flatten()` 返回其可见路径到值的映射，包含可见的 `$`。
 
-Auto 使用 data 规则寻找 leaf。Ref 和 Node evaluator 仅匹配精确类型；子类需要向 `EVALUATORS_REF` 单独贡献。Ref 读取当前 Context；每个子 Node 在独立 child Scope、由父级管理的 child Context 内运行，并在父级收到结果前释放。所有被遍历的 container 都会重建，即使其中没有可求值 leaf；evaluator 的返回结果不会再次遍历。
+Auto 要求 data 规则找到的每个 leaf 都有对应的求值器。字符串和 Node 求值器 仅匹配精确类型；子类需要向 `$.eval.handlers` 单独贡献。字符串路径读取当前 Context；每个子 Node 在独立 child Scope、由父级管理的 child Context 内运行，并在父级收到结果前释放。所有被遍历的 container 都会重建，包括空容器；evaluator 的返回结果不会再次遍历。

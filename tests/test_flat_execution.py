@@ -84,7 +84,7 @@ async def test_deep_owned_contexts_dispose_once_with_local_order(
     assert max(depths) - min(depths) < 20
     assert not root.children
     assert not root._lifecycle._effects
-    assert not root._schema._stores
+    assert not root._store._entries
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

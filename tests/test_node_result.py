@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from slyme.context import Context, ContextPathError, Identity, Ref, Schema
+from slyme.context import Context, ContextPathError, Identity, leaf
 from slyme.execution import await_result, continuation
 from slyme.node import Node, auto, eval_tree, node, wrap
 
@@ -13,9 +13,7 @@ from slyme.node import Node, auto, eval_tree, node, wrap
 def ctx():
     context = Context()
     try:
-        context.declare(
-            {name: Schema.leaf() for name in ("source", "result", "a", "b")}
-        )
+        context.declare({name: leaf() for name in ("source", "result", "a", "b")})
         context.set("source", 2)
         yield context
     finally:
@@ -30,10 +28,10 @@ def test_native_function_and_context_function_share_execution_interface(ctx):
     def contextual(ctx, *, field):
         return ctx.get(field)
 
-    task = node(plain).partial(value=auto(Ref("source")))
+    task = node(plain).partial(value=auto("source"))
     assert task.func is plain
     assert task(ctx) == {"value": 2}
-    assert contextual(ctx, field=Ref("source")) == 2
+    assert contextual(ctx, field="source") == 2
     assert task.inject_ctx is False and contextual.inject_ctx is True
 
 
@@ -67,7 +65,7 @@ def test_result_preserves_identity_and_normal_none_values(ctx):
         return value
 
     value = {"items": []}
-    task = identity.to(Ref("result"))
+    task = identity.to("result")
     assert task(ctx, value=value) is value
     assert ctx.get("result") is value
     value["items"].append(1)
@@ -80,15 +78,16 @@ def test_result_preserves_identity_and_normal_none_values(ctx):
 
 def test_result_projection_uses_selected_paths_not_flattened_leaf_positions(ctx):
     value = {"items": [10, {"payload": {"nested": 20}}], "ignored": 30}
-    task = node(lambda: value).to({"items": [Ref("a"), {"payload": Ref("b")}]})
+    task = node(lambda: value).to({"items": ["a", {"payload": "b"}]})
     assert task(ctx) is value
     assert ctx.get("a") == 10
     assert ctx.get("b") is value["items"][1]["payload"]
 
 
 def test_incompatible_projection_checks_every_selection_before_writing(ctx):
-    ctx.set_many({"a": 100, "b": 200})
-    task = node(lambda: {"first": 1}).to({"first": Ref("a"), "missing": Ref("b")})
+    ctx.set("a", 100)
+    ctx.set("b", 200)
+    task = node(lambda: {"first": 1}).to({"first": "a", "missing": "b"})
     with pytest.raises(KeyError) as error:
         task(ctx)
     assert isinstance(error.value, KeyError)
@@ -97,15 +96,15 @@ def test_incompatible_projection_checks_every_selection_before_writing(ctx):
 
 def test_result_does_not_declare_paths(ctx):
     ctx.set("a", 100)
-    for destination in (Ref("undeclared"), Ref("")):
-        task = node(lambda: [1, 2]).to([Ref("a"), destination])
+    for destination in ("undeclared", ""):
+        task = node(lambda: [1, 2]).to(["a", destination])
         with pytest.raises(ContextPathError):
             task(ctx)
         assert ctx.get("a") == 100
 
 
 def test_mixed_result_registers_with_execution_context_owner(ctx):
-    ctx.declare({"service": Schema.leaf(mode="register")})
+    ctx.declare({"service": leaf(mode="register")})
     closed = []
 
     class Service:
@@ -115,7 +114,7 @@ def test_mixed_result_registers_with_execution_context_owner(ctx):
     service = Service()
     result = {"count": 3, "service": service}
     child = ctx.fork()
-    task = node(lambda: result).to({"count": "a", "service": Ref("service")})
+    task = node(lambda: result).to({"count": "a", "service": "service"})
     assert task(child) is result
     assert ctx.get("a") == 3 and ctx.get("service") is service
     child.dispose()
@@ -125,7 +124,7 @@ def test_mixed_result_registers_with_execution_context_owner(ctx):
 
 
 def test_registration_conflicts_and_scope_shadowing_follow_context(ctx):
-    ctx.declare({"service": Schema.leaf(mode="register")})
+    ctx.declare({"service": leaf(mode="register")})
     original, replacement = object(), object()
     remove = ctx.register("service", original)
     task = node(lambda: replacement).to("service")
@@ -141,10 +140,9 @@ def test_registration_conflicts_and_scope_shadowing_follow_context(ctx):
     assert task(ctx) is replacement
 
 
-@pytest.mark.parametrize("duplicate", ["service", Ref("service")])
-def test_duplicate_registration_results_fail_before_any_writes(ctx, duplicate):
-    ctx.declare({"service": Schema.leaf(mode="register")})
-    task = node(lambda: [1, 2, 3]).to(["a", "service", duplicate])
+def test_duplicate_registration_results_fail_before_any_writes(ctx):
+    ctx.declare({"service": leaf(mode="register")})
+    task = node(lambda: [1, 2, 3]).to(["a", "service", "service"])
     with pytest.raises(ContextPathError) as caught:
         task(ctx)
     assert isinstance(caught.value, ContextPathError)
@@ -153,7 +151,7 @@ def test_duplicate_registration_results_fail_before_any_writes(ctx, duplicate):
 
 
 def test_mixed_result_preflights_shape_before_registration(ctx):
-    ctx.declare({"service": Schema.leaf(mode="register")})
+    ctx.declare({"service": leaf(mode="register")})
     task = node(lambda: {"service": object()}).to(
         {"service": "service", "missing": "a"}
     )
@@ -162,49 +160,79 @@ def test_mixed_result_preflights_shape_before_registration(ctx):
     assert not ctx.exists("service") and not ctx.exists("a")
 
 
-def test_registration_conflict_withdraws_batch_and_leaves_assignments_untouched(ctx):
+@pytest.mark.parametrize("invalid", ["missing", "group", "fresh"])
+def test_invalid_result_target_never_installs_an_earlier_registration(ctx, invalid):
+    ctx.declare({"fresh": leaf(mode="register"), "group": {}})
+    task = node(lambda: [1, 2]).to(["fresh", invalid])
+    with pytest.raises(ContextPathError):
+        task(ctx)
+    # Even a withdrawn registration would leave a local binding behind.
+    assert ctx.binding("fresh") is None
+
+
+def test_registration_conflict_withdraws_in_reverse_and_skips_assignments(
+    ctx, monkeypatch
+):
     ctx.declare(
-        {"fresh": Schema.leaf(mode="register"), "service": Schema.leaf(mode="register")}
+        {name: leaf(mode="register") for name in ("first", "second", "service")}
     )
     ctx.register("service", "existing")
     ctx.set("a", "original")
-    task = node(lambda: [1, 2, 3]).to(["a", "fresh", "service"])
-    with pytest.raises(ContextPathError):
+    effects = tuple(ctx._lifecycle._effects)
+    withdrawn = []
+    register = Context.register
+
+    def observe(self, path, value):
+        remove = register(self, path, value)
+
+        def cleanup():
+            withdrawn.append(path)
+            remove()
+
+        return cleanup
+
+    monkeypatch.setattr(Context, "register", observe)
+    task = node(lambda: [1, 2, 3, 4]).to(["a", "first", "second", "service"])
+    with pytest.raises(ContextPathError, match="existing local"):
         task(ctx)
+    assert withdrawn == ["second", "first"]
     assert ctx.get("service") == "existing"
-    assert ctx.get("a") == "original" and not ctx.exists("fresh")
+    assert ctx.get("a") == "original"
+    assert not ctx.exists("first") and not ctx.exists("second")
+    assert tuple(ctx._lifecycle._effects) == effects
+    ctx.register("first", "retry")()
 
 
 def test_assignments_see_installed_registrations_and_only_the_last_value(
     ctx, monkeypatch
 ):
-    ctx.declare({"service": Schema.leaf(mode="register")})
+    ctx.declare({"service": leaf(mode="register")})
     observed = []
-    set_many = Context.set_many
+    assign = Context.set
 
-    def observe(self, updates):
-        observed.append((self.get("service"), list(updates.values())))
-        set_many(self, updates)
+    def observe(self, path, value):
+        observed.append((self.get("service"), path, value))
+        assign(self, path, value)
 
-    monkeypatch.setattr(Context, "set_many", observe)
+    monkeypatch.setattr(Context, "set", observe)
     result = [1, "installed", 2]
-    task = node(lambda: result).to(["a", "service", Ref("a")])
+    task = node(lambda: result).to(["a", "service", "a"])
     assert task(ctx) is result
-    assert observed == [("installed", [2])]
+    assert observed == [("installed", "a", 2)]
     assert ctx.get("a") == 2
 
 
 def test_assignment_failure_does_not_roll_back_successful_registration_group(
     ctx, monkeypatch
 ):
-    ctx.declare({"service": Schema.leaf(mode="register")})
+    ctx.declare({"service": leaf(mode="register")})
     owner = ctx.fork()
     failure = OSError("assignment failed")
 
-    def fail_assignment(self, updates):
+    def fail_assignment(self, path, value):
         raise failure
 
-    monkeypatch.setattr(Context, "set_many", fail_assignment)
+    monkeypatch.setattr(Context, "set", fail_assignment)
     task = node(lambda: [1, "installed"]).to(["a", "service"])
     with pytest.raises(OSError) as caught:
         task(owner)
@@ -223,16 +251,17 @@ def test_auto_partial_is_lazy_and_preserves_native_values_and_bindings(ctx):
         return value, label
 
     base = combine.partial(label="original")
-    bound = base.auto_partial(value={"source": Ref("source"), "child": child})
+    bound = base.auto_partial(value={"source": "source", "child": child})
     assert calls == [] and dict(base.params) == {"label": "original"}
     assert bound(ctx) == ({"source": 2, "child": 7}, "original")
     ctx.set("source", 4)
     assert bound.auto_partial(label="source")(ctx) == (
         {"source": 4, "child": 7},
-        "source",
-    )  # Strings remain literal, not implicit Context paths.
+        4,
+    )
     assert calls == ["called", "called"]
     assert bound.func is combine.func
+    assert bound.partial(label="source")(ctx)[1] == "source"
 
 
 def test_auto_partial_overridden_sources_are_never_evaluated(ctx):
@@ -242,15 +271,15 @@ def test_auto_partial_overridden_sources_are_never_evaluated(ctx):
     task = node(lambda value: value).auto_partial(value=node(fail))
     assert task(ctx, value=8) == 8
     assert task.partial(value=9)(ctx) == 9
-    assert task.auto_partial(value=Ref("source"))(ctx) == 2
+    assert task.auto_partial(value="source")(ctx) == 2
 
 
 def test_result_overrides_do_not_accumulate_or_mutate_the_original(ctx):
     base = node(lambda: 9)
-    first = base.to(Ref("a"))
-    second = first.to(Ref("b"))
+    first = base.to("a")
+    second = first.to("b")
     assert base.result_to is None
-    assert first.result_to == Ref("a")
+    assert first.result_to == "a"
     second(ctx)
     assert not ctx.exists("a") and ctx.get("b") == 9
 
@@ -323,8 +352,8 @@ def test_retry_reevaluates_auto_and_publishes_only_outer_success(ctx):
             return (yield wrapped(ctx))
 
     graph = wrap(
-        retry.partial(source=Ref("source")), attempt.partial(value=auto(Ref("source")))
-    ).to(Ref("result"))
+        retry.partial(source="source"), attempt.partial(value=auto("source"))
+    ).to("result")
     assert graph(ctx) == 3
     assert events == [2, 3] and ctx.get("result") == 3
 
@@ -338,7 +367,7 @@ def test_cache_short_circuit_still_publishes_outer_result(ctx):
         return value
 
     value = {"cached": True}
-    graph = wrap(cached.partial(value=value), leaf).to(Ref("result"))
+    graph = wrap(cached.partial(value=value), leaf).to("result")
     assert graph(ctx) is value and ctx.get("result") is value
     assert calls == []
 
@@ -359,8 +388,8 @@ def test_child_scope_changes_auto_context_and_cleanup_precedes_outer_result(ctx)
         finally:
             yield child.dispose()
 
-    leaf = node(lambda *, value: value).partial(value=auto(Ref("source")))
-    graph = wrap(scoped.partial(source=Ref("source")), leaf).to(Ref("result"))
+    leaf = node(lambda *, value: value).partial(value=auto("source"))
+    graph = wrap(scoped.partial(source="source"), leaf).to("result")
     assert graph(ctx) == 8
     assert ctx.get("source") == 2 and ctx.get("result") == 8
     assert events == ["closed"]
@@ -380,7 +409,7 @@ def test_auto_node_evaluation_retains_temporary_lifecycle(ctx):
 
 @pytest.mark.parametrize("mode", ["assign", "register"])
 async def test_async_result_is_published_after_completion(ctx, mode):
-    ctx.declare({"async_result": Schema.leaf(mode=mode)})
+    ctx.declare({"async_result": leaf(mode=mode)})
     started, release = asyncio.Event(), asyncio.Event()
 
     @node
@@ -389,7 +418,7 @@ async def test_async_result_is_published_after_completion(ctx, mode):
         await release.wait()
         return {"value": 3}
 
-    pending = asyncio.create_task(await_result(operation.to(Ref("async_result"))(ctx)))
+    pending = asyncio.create_task(await_result(operation.to("async_result")(ctx)))
     try:
         await asyncio.wait_for(started.wait(), 1)
         assert not ctx.exists("async_result")
@@ -416,7 +445,7 @@ async def test_cancel_unwinds_layer_without_publishing(ctx):
         finally:
             events.append("closed")
 
-    graph = wrap(cleanup, work).to(Ref("result"))
+    graph = wrap(cleanup, work).to("result")
     pending = asyncio.create_task(await_result(graph(ctx)))
     try:
         await asyncio.wait_for(started.wait(), 1)
@@ -428,7 +457,7 @@ async def test_cancel_unwinds_layer_without_publishing(ctx):
 
 
 async def test_shared_node_keeps_concurrent_bindings_and_results_local(ctx):
-    contexts = [ctx.derive(bindings={Ref("result"): Identity()}) for _ in range(2)]
+    contexts = [ctx.derive(bindings={"result": Identity()}) for _ in range(2)]
     ready = [asyncio.Event(), asyncio.Event()]
 
     @node
@@ -437,7 +466,7 @@ async def test_shared_node_keeps_concurrent_bindings_and_results_local(ctx):
         await ready[1 - index].wait()
         return index
 
-    shared = work.to(Ref("result"))
+    shared = work.to("result")
     try:
         results = await asyncio.wait_for(
             asyncio.gather(
@@ -465,7 +494,7 @@ def test_result_placement_exposes_inner_vs_outer_success(ctx):
 
     leaf = node(lambda: 3)
     with pytest.raises(ValueError):
-        wrap(reject, leaf.to(Ref("a"))).to(Ref("b"))(ctx)
+        wrap(reject, leaf.to("a")).to("b")(ctx)
     assert ctx.get("a") == 3 and not ctx.exists("b")
 
 

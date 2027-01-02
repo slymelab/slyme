@@ -1,6 +1,6 @@
 # 生命周期（Lifecycle）
 
-每个 Context 创建一个私有的 `Lifecycle(ctx, dispose_mode=...)`，管理自身 effect、释放策略和释放状态。`ctx.dispose_mode` 是转发到 Lifecycle 的只读 property，不重复存储。父子树只由 Context 保存；Lifecycle 通过自己的 `ctx` 查找祖先和子级。子级释放登记为父级的内部 effect，遵循父级的释放策略。所有 effect 结束后，包括清理失败时，Lifecycle 调用 `Context._finalize()` 完成内部归属和数据收尾；应用根还会将 Store 从 Schema 注销。Lifecycle 没有独立的 parent 或 finalizer 配置。应用应通过 `ctx.effect()` 登记清理，而不是重写 `Context.dispose()`。
+每个 Context 创建一个私有的 `Lifecycle(ctx, dispose_mode=...)`，管理自身 effect、释放策略和释放状态。`ctx.dispose_mode` 是转发到 Lifecycle 的只读 property，不重复存储。父子树只由 Context 保存；Lifecycle 通过自己的 `ctx` 查找祖先和子级。子级释放登记为父级的内部 effect，遵循父级的释放策略。所有 effect 结束后，包括清理失败时，Lifecycle 调用 `Context._finalize()` 完成内部归属和数据收尾；应用根还会释放自己的存储区。Lifecycle 没有独立的 parent 或 finalizer 配置。应用应通过 `ctx.effect()` 登记清理，而不是重写 `Context.dispose()`。
 
 Effect 的 `setup`、`dispose`、`finalize`，Lifecycle 的 `dispose`，以及 Context 的 `_finalize` 都在每个实例上使用 `once` 包装，以同名实例属性遮蔽类方法。各实例独立保存结果或异常。finalize 只处理内部收尾；应用必须调用 `dispose()`，先执行所拥有的清理。
 
@@ -10,7 +10,7 @@ Lifecycle 状态依次为 `ACTIVE → DISPOSE_PENDING → DISPOSING → DISPOSED
 
 `ctx.children` 按创建顺序返回直接子级的 tuple 快照。子级在异步清理期间仍然挂靠父级，释放结束后才移除，失败时也会移除。已释放的 Context 没有子级，但保留原来的 `parent` 引用。Scope 继承与这棵归属树相互独立。
 
-构造过程先登记子级归属，再获取 Scope 可见性。获取时先登记整条 Scope 父链的 viewer，再恢复 binding 数据。恢复或默认配置安装失败时，统一通过 Context dispose 回滚，Store acquire 不自行回滚。每次 viewer 登记必须恰好释放一次；Context dispose 和 finalize 的重复调用由各实例的 `once` 包装处理。
+构造过程先登记子级归属，再获取 Scope 可见性。获取时先登记整条 Scope 父链的 viewer，再恢复 binding 数据。恢复或默认配置安装失败时，统一通过 Context dispose 回滚，存储区不会自行回滚 Scope 的获取操作。每次 viewer 登记必须恰好释放一次；Context dispose 和 finalize 的重复调用由各实例的 `once` 包装处理。
 
 `@node` 直接返回可调用的 Node，调用它时执行原函数；使用 `partial(**params)` 派生新的参数绑定。组装和执行不区分定义树与执行树。
 
@@ -48,17 +48,15 @@ facet 属于 Context 实例，而不是 Scope 身份。即使共享父级 Scope�
 ## 构建与修改
 
 ```python
-from slyme.context import Context, Schema
+from slyme.context import Context, leaf
 from slyme.node import node, auto, wrap
 
-R = Schema(
-    {
-        "user": {"age": Schema.leaf(), "name": Schema.leaf()},
-        "a": Schema.leaf(),
-        "b": Schema.leaf(),
-        "items": Schema.leaf(),
-    }
-)
+R = {
+    "user": {"age": leaf(), "name": leaf()},
+    "a": leaf(),
+    "b": leaf(),
+    "items": leaf(),
+}
 
 
 @node(inject_ctx=True)
@@ -66,7 +64,7 @@ def process(ctx: Context, /, *, timeout: int = 30, data: list):
     return timeout, data
 
 
-task = process.partial(data=auto([R.resolve("user.age"), R.resolve("user.name")]))
+task = process.partial(data=auto(["user.age", "user.name"]))
 task = task.partial(timeout=60)
 ```
 
@@ -82,9 +80,9 @@ task = task.partial(timeout=60)
 4. 将静态参数容器直接传给用户函数；
 5. 成功完成后按 result_to 配置写入返回值，并返回原始结果。
 
-参数绑定使用浅快照，不做深拷贝。在 Node 内修改非 Auto 的 `list`、`dict` 或其他叶子，会直接修改该元素上的实时参数，并被后续调用观察到。每个 Auto 参数都会按 Tree 规则遍历并重建容器，无论其中是否包含可求值叶子。普通叶子和 evaluator 返回值仍然共享。
+参数绑定使用浅快照，不做深拷贝。在 Node 内修改非 Auto 的 `list`、`dict` 或其他叶子，会直接修改该元素上的实时参数，并被后续调用观察到。每个 Auto 参数都会按 Tree 规则遍历并重建容器。每个叶子必须有对应的求值器，返回值保持身份。
 
-需要另一张可独立配置的图时，应调用 `partial(...)` 或重新调用组装函数。`context.fork()` 创建由当前 Context 管理的生命周期子级，并默认共享 `context.scope`。子级需要独立局部数据层和实时 Scope 分层查找时，应使用 `context.fork(scope=context.scope.fork())`；所选业务子树的字段都采用 `assign` 模式时，可以创建新根并声明相应路径，再用 `snapshot.set_many(context.get("app").flatten())` 物化值；`register` 字段需要在新 owner 上显式调用 `register()`。这些操作都不会复制应用值。
+需要另一张可独立配置的图时，应调用 `partial(...)` 或重新调用组装函数。`context.fork()` 创建由当前 Context 管理的生命周期子级，并默认共享 `context.scope`。子级需要独立局部数据层和实时 Scope 分层查找时，应使用 `context.fork(scope=context.scope.fork())`；所选业务子树的字段都采用 `assign` 模式时，可以创建新根并声明相应路径，再遍历 `context.flatten("app").items()`，逐项调用 `snapshot.set(path, value)` 物化值；`register` 字段需要在新 owner 上显式调用 `register()`。这些操作都不会复制应用值。
 
 Context 拥有子 Context，以及通过 `effect()`、`register()` 和 `declare()` 注册的 cleanup。其 `dispose_mode` 决定直接归属项采用串行还是批量清理。`dispose()` 同步完成时返回 `None`，遇到异步清理则返回 awaitable；两者均可使用 `await await_result(ctx.dispose())` 完成。Context 不会自动拥有使用它的任意 task，应用应先停止并等待这些 task，再释放 Context。
 
@@ -121,17 +119,17 @@ from slyme.node import auto, wrap
 
 ctx = Context()
 ctx.declare(R)
-ctx.set_many({R.resolve("a"): 1, R.resolve("b"): 2, R.resolve("items"): [1, 2]})
+ctx.set("a", 1)
+ctx.set("b", 2)
+ctx.set("items", [1, 2])
 
-process.partial(data=auto([R.resolve("a"), R.resolve("b")]))(
-    ctx
-)  # Auto 生成求值后的 list [1, 2]
-process.partial(data=auto(R.resolve("items")))(ctx)  # data 是 Context 中保存的 list
+process.partial(data=auto(["a", "b"]))(ctx)  # Auto 生成求值后的 list [1, 2]
+process.partial(data=auto("items"))(ctx)  # data 是 Context 中保存的 list
 ```
 
-Auto Ref 会从 `ctx` 读取值；每个 Auto 子 Node 则使用由父 Context 管理、绑定到独立 child Scope 的 Context 执行。子调用和同步清理内联执行；异步结果在被等待时并发调度，结果保持输入顺序。每个子节点无论成功还是失败，都在自己的 `finally` 中释放 Context，不等待其他 sibling。在调用者未取消的情况下，求值会等待所有子节点及其清理完成，再报告错误或执行父函数。
+Auto 路径会从 `ctx` 读取值；每个 Auto 子 Node 则使用由父 Context 管理、绑定到独立 child Scope 的 Context 执行。子调用和同步清理内联执行；异步结果在被等待时并发调度，结果保持输入顺序。每个子节点无论成功还是失败，都在自己的 `finally` 中释放 Context，不等待其他 sibling。在调用者未取消的情况下，求值会等待所有子节点及其清理完成，再报告错误或执行父函数。
 
-Auto 会尝试执行所有 sibling 和所有 evaluator 组，包括同步求值已经失败的情况。Evaluator 组互相独立，可以并发执行；Ref 查找失败不会阻止 Node 求值。子节点失败或取消不会取消其他 sibling，求值会等待所有节点结束。错误组成嵌套异常组：外层按 evaluator 组首次出现的顺序排列，内置 evaluator 的组按其输入顺序排列。组内只包含失败，每个求值组的消息列出失败项的原始输入索引，不提供部分成功结果。子 Context 的清理错误作为该子节点的错误；如果 Node 本身也失败，Python 的 `finally` 语义会将 Node 异常保留为清理错误的 `__context__`。Node 原样传播原始异常和异常组。作为普通返回值的异常对象仍是数据。某个子节点一直不结束，求值就会一直等待；超时和 abort 策略由应用负责。
+Auto 会尝试执行所有 sibling 和所有 evaluator 组，包括同步求值已经失败的情况。Evaluator 组互相独立，可以并发执行；路径查找失败不会阻止 Node 求值。子节点失败或取消不会取消其他 sibling，求值会等待所有节点结束。错误组成嵌套异常组：外层按 evaluator 组首次出现的顺序排列，内置 evaluator 的组按其输入顺序排列。组内只包含失败，每个求值组的消息列出失败项的原始输入索引，不提供部分成功结果。子 Context 的清理错误作为该子节点的错误；如果 Node 本身也失败，Python 的 `finally` 语义会将 Node 异常保留为清理错误的 `__context__`。Node 原样传播原始异常和异常组。作为普通返回值的异常对象仍是数据。某个子节点一直不结束，求值就会一直等待；超时和 abort 策略由应用负责。
 
 取消外层求值 Task 时，asyncio 会将取消传播给尚未完成的子任务，不汇总部分求值结果。每个子节点都会进入自己的 `finally` 清理。等待清理期间的取消可能使求值先退出，而由 Context 管理的清理继续在后台运行。同步子节点在事件循环线程内直接执行，执行期间无法被打断。Task 取消不保证底层网络、线程或进程中的工作已经停止；这些行为由应用适配层负责。
 

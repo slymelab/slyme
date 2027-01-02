@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import pytest
 
-from slyme.context import Context, Schema
+from slyme.context import Context, leaf
 from slyme.execution import await_result, continuation
 from slyme.node import Node, auto, node, wrap
 from slyme.utils.exception import exception_group
@@ -168,8 +168,8 @@ async def test_compose_preserves_context_replacement_and_multiple_next_calls(
     asynchronous: bool,
 ) -> None:
     ctx = Context()
-    ctx.declare(Schema({"value": Schema.leaf()}))
-    ctx.set_many({"value": 1})
+    ctx.declare({"value": leaf()})
+    ctx.set("value", 1)
     child = ctx.fork(scope=ctx.scope.fork())
     child.set("value", 2)
 
@@ -217,7 +217,7 @@ async def test_node_auto_uses_each_delegated_context_and_skips_short_circuits(
     short_circuit: bool,
 ) -> None:
     ctx = Context()
-    ctx.declare({"value": Schema.leaf()})
+    ctx.declare({"value": leaf()})
     ctx.set("value", 1)
     child = ctx.derive()
     child.set("value", 2)

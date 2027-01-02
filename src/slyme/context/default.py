@@ -1,7 +1,7 @@
 # Copyright 2026 The SlymeLab Team
 # SPDX-License-Identifier: MIT
 
-"""Framework paths and root-owned default contributions.
+"""Root-owned default contributions for Context.
 
 Only immutable rule definitions are shared between applications. Mutable
 compositions are installed separately for each root Context.
@@ -17,22 +17,14 @@ from slyme.tree import TreeRules
 from slyme.tree.common import DATA_RULES
 
 from .compose import Compose, ComposeRegistration
-from .schema import Ref, Schema
+from .store import leaf
 
 if TYPE_CHECKING:
-    from slyme.inspection.core import Interpreter
     from slyme.node.eval import BatchEvaluatorFunc
 
     from .core import Context
 
-__all__ = [
-    "DATA_TREE_REF",
-    "EVALUATORS_REF",
-    "INSPECTION_TREE_RULES_REF",
-    "INSPECTION_INTERPRETERS_REF",
-    "INSPECTION_TYPE_NAMES_REF",
-    "INSPECTION_RAW_VALUE_TYPES_REF",
-]
+__all__: list[str] = []
 
 _T = TypeVar("_T")
 
@@ -99,38 +91,17 @@ class TypeLayer(Generic[_T]):
         return result
 
 
-DATA_TREE_REF = Ref[Compose[TreeLayer, TreeRules]]("$.tree.data.rules")
-EVALUATORS_REF = Ref[
-    Compose[TypeLayer["BatchEvaluatorFunc"], dict[type, "BatchEvaluatorFunc"]]
-]("$.eval.handlers")
-INSPECTION_TREE_RULES_REF = Ref[Compose[TreeLayer, TreeRules]](
-    "$.inspection.tree_rules"
-)
-INSPECTION_INTERPRETERS_REF = Ref[
-    Compose[TypeLayer["Interpreter"], dict[type, "Interpreter"]]
-]("$.inspection.interpreters")
-INSPECTION_TYPE_NAMES_REF = Ref[Compose[TypeLayer[str], dict[type, str]]](
-    "$.inspection.type_names"
-)
-INSPECTION_RAW_VALUE_TYPES_REF = Ref[Compose[TypeLayer[None], dict[type, None]]](
-    "$.inspection.raw_value_types"
-)
-
-
 def _declare_defaults(ctx: Context) -> None:
+    # Share each provider across the store, not its scoped contributions.
+    provider = leaf(mode="register", scoped=False)
     ctx.declare(
         {
             "$": {
                 "tree": {
-                    "data": {"rules": Schema.leaf(mode="register")},
+                    "data": {"rules": provider},
                 },
-                "eval": {"handlers": Schema.leaf(mode="register")},
-                "inspection": {
-                    "tree_rules": Schema.leaf(mode="register"),
-                    "interpreters": Schema.leaf(mode="register"),
-                    "type_names": Schema.leaf(mode="register"),
-                    "raw_value_types": Schema.leaf(mode="register"),
-                },
+                "eval": {"handlers": provider},
+                "inspection": {"tree_rules": provider},
             }
         }
     )
@@ -138,48 +109,25 @@ def _declare_defaults(ctx: Context) -> None:
 
 def _install_defaults(ctx: Context) -> None:
     # Lazy imports avoid the Context/Node import cycle.
-    from slyme.inspection.common import (
-        KEY_INSPECTION_TREE_RULES,
-        KEY_INSPECTION_TYPE_NAMES,
-        SCALAR_TYPES,
-    )
+    from slyme.inspection.common import COMMON_INSPECTION_TREE_RULES
     from slyme.node.core import Node
-    from slyme.node.eval import node_evaluator, ref_evaluator
-    from slyme.node.inspection import (
-        NODE_INSPECTION_TREE_RULES,
-        NODE_INSPECTION_TYPE_NAMES,
-    )
+    from slyme.node.eval import node_evaluator, path_evaluator
+    from slyme.node.inspection import NODE_INSPECTION_TREE_RULES
 
-    from .inspection import (
-        CONTEXT_INSPECTION_INTERPRETERS,
-        CONTEXT_INSPECTION_TREE_RULES,
-        CONTEXT_INSPECTION_TYPE_NAMES,
-    )
+    from .inspection import CONTEXT_INSPECTION_TREE_RULES
 
     data = Compose(factory=lambda _: TreeLayer(), query=TreeLayer.merge)
     evaluators: Compose[
         TypeLayer[BatchEvaluatorFunc], dict[type, BatchEvaluatorFunc]
     ] = Compose(factory=lambda _: TypeLayer(), query=TypeLayer.merge)
     inspection_rules = Compose(factory=lambda _: TreeLayer(), query=TreeLayer.merge)
-    interpreters: Compose[TypeLayer[Interpreter], dict[type, Interpreter]] = Compose(
-        factory=lambda _: TypeLayer(), query=TypeLayer.merge
-    )
-    type_names: Compose[TypeLayer[str], dict[type, str]] = Compose(
-        factory=lambda _: TypeLayer(), query=TypeLayer.merge
-    )
-    raw_value_types: Compose[TypeLayer[None], dict[type, None]] = Compose(
-        factory=lambda _: TypeLayer(), query=TypeLayer.merge
-    )
-    ctx.register(DATA_TREE_REF, data)
-    ctx.register(EVALUATORS_REF, evaluators)
-    ctx.register(INSPECTION_TREE_RULES_REF, inspection_rules)
-    ctx.register(INSPECTION_INTERPRETERS_REF, interpreters)
-    ctx.register(INSPECTION_TYPE_NAMES_REF, type_names)
-    ctx.register(INSPECTION_RAW_VALUE_TYPES_REF, raw_value_types)
+    ctx.register("$.tree.data.rules", data)
+    ctx.register("$.eval.handlers", evaluators)
+    ctx.register("$.inspection.tree_rules", inspection_rules)
     ctx.effect(lambda: data.register(ctx.scope, DATA_RULES))
     ctx.effect(
         lambda: evaluators.register(
-            ctx.scope, {Ref: ref_evaluator, Node: node_evaluator}
+            ctx.scope, {str: path_evaluator, Node: node_evaluator}
         )
     )
     ctx.effect(
@@ -189,23 +137,8 @@ def _install_defaults(ctx: Context) -> None:
                 (
                     NODE_INSPECTION_TREE_RULES,
                     CONTEXT_INSPECTION_TREE_RULES,
-                    KEY_INSPECTION_TREE_RULES,
-                    DATA_RULES,
+                    COMMON_INSPECTION_TREE_RULES,
                 )
             ),
-        )
-    )
-    ctx.effect(
-        lambda: interpreters.register(ctx.scope, CONTEXT_INSPECTION_INTERPRETERS)
-    )
-    ctx.effect(lambda: raw_value_types.register(ctx.scope, dict.fromkeys(SCALAR_TYPES)))
-    ctx.effect(
-        lambda: type_names.register(
-            ctx.scope,
-            {
-                **CONTEXT_INSPECTION_TYPE_NAMES,
-                **NODE_INSPECTION_TYPE_NAMES,
-                **KEY_INSPECTION_TYPE_NAMES,
-            },
         )
     )

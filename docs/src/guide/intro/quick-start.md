@@ -5,7 +5,7 @@ This example builds a small pipeline in which one Node derives prompts and anoth
 ```python
 from time import monotonic
 
-from slyme.context import Context, Schema, ref
+from slyme.context import Context, leaf
 from slyme.node import AnyNode, auto, node, wrap
 
 
@@ -29,8 +29,8 @@ def timing(ctx: Context, wrapped: AnyNode[list[str]], name: str):
 
 
 def build() -> AnyNode[list[str]]:
-    formatter = format_prompts.partial(articles=auto(ref("input.articles")))
-    task = call_llm.partial(prompts=auto(formatter)).to(ref("output.responses"))
+    formatter = format_prompts.partial(articles=auto("input.articles"))
+    task = call_llm.partial(prompts=auto(formatter)).to("output.responses")
     return wrap(timing.partial(name="llm"), task)
 
 
@@ -38,8 +38,8 @@ ctx = Context()
 try:
     ctx.declare(
         {
-            "input": {"articles": Schema.leaf()},
-            "output": {"responses": Schema.leaf()},
+            "input": {"articles": leaf()},
+            "output": {"responses": leaf()},
         }
     )
     ctx.set(

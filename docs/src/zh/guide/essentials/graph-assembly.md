@@ -8,18 +8,18 @@
 
 ```python
 from slyme.node import AnyNode, sequential, wrap
-from slyme.context import Schema
+from slyme.context import leaf
 # 假设有定义好的 nodes
 # from my_nodes import load_data, process_data, save_data
 
-R = Schema({"process_config": Schema.leaf(), "output_path": Schema.leaf()})
+R = {"process_config": leaf(), "output_path": leaf()}
 
 
 def create_data_pipeline(source_path: str) -> AnyNode[None]:
-    # 1. 实例化各个 Node — 通过关键字参数直接传入 Ref
+    # 1. 实例化各个 Node — 通过关键字参数直接传入 路径
     load_node = load_data.partial(path=source_path)
-    process_node = process_data.partial(config=R.resolve("process_config"))
-    save_node = save_data.partial(output=R.resolve("output_path"))
+    process_node = process_data.partial(config="process_config")
+    save_node = save_data.partial(output="output_path")
 
     # 2. 组装并返回一棵完整的 Node 树
     return sequential.partial(nodes=[load_node, process_node, save_node])
@@ -40,16 +40,16 @@ pipeline = create_data_pipeline("/path/to/data")
 
 ```python
 from slyme.node import AnyNode, sequential, wrap
-from slyme.context import Schema
+from slyme.context import leaf
 
-R = Schema({"default_config": Schema.leaf(), "output_path": Schema.leaf()})
+R = {"default_config": leaf(), "output_path": leaf()}
 
 
 def base_pipeline() -> AnyNode[None]:
     return sequential.partial(
         nodes=[
             load_data.partial(path="default_path"),
-            process_data.partial(config=R.resolve("default_config")),
+            process_data.partial(config="default_config"),
         ]
     )
 
@@ -64,7 +64,7 @@ def custom_pipeline(new_path: str) -> AnyNode[None]:
         nodes=[
             first.partial(path=new_path),
             *rest,
-            save_data.partial(output=R.resolve("output_path")),
+            save_data.partial(output="output_path"),
         ]
     )
 ```

@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from slyme.context import Context, Schema
+from slyme.context import Context, leaf
 from slyme.execution import await_result
 
 
@@ -51,7 +51,7 @@ async def test_state_distinguishes_pending_children_from_disposing_owner() -> No
 
 def test_view_exposes_its_owner_and_absolute_path_after_disposal() -> None:
     ctx = Context()
-    ctx.declare({"group": {"nested": {"value": Schema.leaf()}}})
+    ctx.declare({"group": {"nested": {"value": leaf()}}})
     ctx.set("group.nested.value", 1)
     child = ctx.fork()
     root_view = child.get("")

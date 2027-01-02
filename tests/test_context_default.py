@@ -5,23 +5,8 @@ from dataclasses import dataclass
 
 import pytest
 
-from slyme.context import (
-    DATA_TREE_REF,
-    EVALUATORS_REF,
-    INSPECTION_TREE_RULES_REF,
-    Compose,
-    Context,
-    Identity,
-    Ref,
-    Schema,
-    Scope,
-    ScopeBinding,
-)
+from slyme.context import Context, Identity, ScopeBinding, leaf
 from slyme.context.core import ContextPathError
-from slyme.context.default import (
-    TreeLayer,
-    TypeLayer,
-)
 from slyme.execution import await_result
 from slyme.node import auto, node
 from slyme.node.eval import eval_tree
@@ -58,63 +43,49 @@ def test_defaults_are_root_owned_and_forks_do_not_install_again() -> None:
     left, right = Context(), Context()
     baseline = tuple(left._lifecycle._effects)
     child = left.fork()
-    for ref in (DATA_TREE_REF, INSPECTION_TREE_RULES_REF, EVALUATORS_REF):
-        assert child.get(ref) is left.get(ref)
-        assert left.get(ref) is not right.get(ref)
+    for path in ("$.tree.data.rules", "$.inspection.tree_rules", "$.eval.handlers"):
+        assert child.get(path) is left.get(path)
+        assert left.get(path) is not right.get(path)
     assert not child._lifecycle._effects
     assert tuple(left._lifecycle._effects) == (*baseline, left._children[child])
-    data = left.get(DATA_TREE_REF)
+    data = left.get("$.tree.data.rules")
     child.effect(lambda: data.register(child.scope, TreeRules({Box: BOX_HANDLER})))
     assert Box in data.resolve(left.scope).handlers
-    assert Box not in right.get(DATA_TREE_REF).resolve(right.scope).handlers
+    assert Box not in right.get("$.tree.data.rules").resolve(right.scope).handlers
     child.dispose()
     assert Box not in data.resolve(left.scope).handlers
     retained = [
-        left.get(ref)
-        for ref in (DATA_TREE_REF, INSPECTION_TREE_RULES_REF, EVALUATORS_REF)
+        left.get(path)
+        for path in ("$.tree.data.rules", "$.inspection.tree_rules", "$.eval.handlers")
     ]
     left.dispose()
     assert all(not tuple(compose.layers(left.scope)) for compose in retained)
-    assert not left._store._data
+    assert not left._store._entries
     assert all(not usage.viewers for usage in left._store._scope_usages.values())
     right.dispose()
 
 
-def test_unrelated_scope_requires_explicit_configuration_without_root_fallback() -> (
-    None
-):
+def test_shared_providers_allow_independent_tree_and_evaluator_contributions() -> None:
     root = Context()
-    detached = root.fork(scope=Scope())
-    detached.declare({"value": Schema.leaf()})
-    detached.set("value", 7)
-    assert detached.get("value") == 7
-    assert detached.keys() == ("value",)
-    with pytest.raises(ContextPathError):
-        detached.get(DATA_TREE_REF)
-    with pytest.raises(ContextPathError):
-        eval_tree(detached, [])
-
-    rules = Compose(
-        factory=lambda _: TreeLayer(),
-        query=TreeLayer.merge,
+    rules, evaluators = root.get("$.tree.data.rules"), root.get("$.eval.handlers")
+    child = root.derive()
+    rules.bind(child.scope, ScopeBinding(blocked=True))
+    evaluators.bind(child.scope, ScopeBinding(blocked=True))
+    child.declare({"value": leaf()})
+    child.set("value", 7)
+    assert child.get("$.tree.data.rules") is rules
+    assert child.get("$.eval.handlers") is evaluators
+    assert not rules.resolve(child.scope).handlers
+    assert not evaluators.resolve(child.scope)
+    child.effect(lambda: rules.register(child.scope, rules.resolve(root.scope)))
+    assert node(lambda: 7).to("value")(child) == 7
+    field = "value"
+    with pytest.raises(TypeError, match="leaf type str"):
+        eval_tree(child, [field])
+    child.effect(
+        lambda: evaluators.register(child.scope, evaluators.resolve(root.scope))
     )
-    detached.register(DATA_TREE_REF, rules)
-    detached.effect(
-        lambda: rules.register(
-            detached.scope, root.get(DATA_TREE_REF).resolve(root.scope)
-        )
-    )
-    assert node(lambda: 7).to("value")(detached) == 7
-    with pytest.raises(ContextPathError):
-        eval_tree(detached, [])
-    evaluators = Compose(factory=lambda _: TypeLayer(), query=TypeLayer.merge)
-    detached.register(EVALUATORS_REF, evaluators)
-    detached.effect(
-        lambda: evaluators.register(
-            detached.scope, root.get(EVALUATORS_REF).resolve(root.scope)
-        )
-    )
-    assert eval_tree(detached, [root.resolve("value")]) == [7]
+    assert eval_tree(child, [field]) == [7]
     root.dispose()
 
 
@@ -122,16 +93,17 @@ def test_rule_composition_uses_identity_routes_and_rejects_duplicate_types_in_on
     None
 ):
     root = Context()
-    rules = root.get(DATA_TREE_REF)
+    rules = root.get("$.tree.data.rules")
     left_id, right_id = Identity(), Identity()
-    left = root.derive(bindings={rules: left_id})
-    right = root.derive(bindings={rules: right_id})
-    joined = root.derive(
-        bindings={rules: ScopeBinding((Identity(), left_id, right_id))}
-    )
+    left = root.derive()
+    rules.bind(left.scope, left_id)
+    right = root.derive()
+    rules.bind(right.scope, right_id)
+    joined = root.derive()
+    rules.bind(joined.scope, ScopeBinding((Identity(), left_id, right_id)))
     first = TreeHandler(lambda box: (("first",), TreeAux()), BOX_HANDLER.unflatten)
     second = TreeHandler(lambda box: (("second",), TreeAux()), BOX_HANDLER.unflatten)
-    rules = root.get(DATA_TREE_REF)
+    rules = root.get("$.tree.data.rules")
     remove_left = left.effect(
         lambda: rules.register(left.scope, TreeRules({Box: first}))
     )
@@ -153,21 +125,16 @@ def test_rule_composition_uses_identity_routes_and_rejects_duplicate_types_in_on
     root.dispose()
 
 
-def test_isolated_tree_rules_do_not_affect_schema_or_parent_rules() -> None:
+def test_isolated_tree_rules_do_not_affect_declaration_or_parent_rules() -> None:
     root = Context()
-    isolated = root.derive(bindings={DATA_TREE_REF: ScopeBinding(blocked=True)})
-    isolated.register(
-        DATA_TREE_REF,
-        Compose(
-            factory=lambda _: TreeLayer(),
-            query=TreeLayer.merge,
-        ),
-    )
-    isolated.declare({"group": {"value": Schema.leaf()}})
+    isolated = root.derive()
+    root.get("$.tree.data.rules").bind(isolated.scope, ScopeBinding(blocked=True))
+    isolated.declare({"group": {"value": leaf()}})
     isolated.set("group.value", 3)
-    tree = [isolated.resolve("group.value")]
-    assert eval_tree(isolated, tree) is tree
-    assert root.get(DATA_TREE_REF).resolve(root.scope).handlers[list]
+    tree = ["group.value"]
+    with pytest.raises(TypeError, match="leaf type list"):
+        eval_tree(isolated, tree)
+    assert root.get("$.tree.data.rules").resolve(root.scope).handlers[list]
     assert isolated.get("group.value") == 3
     root.dispose()
 
@@ -189,18 +156,17 @@ def test_tree_rules_snapshot_handlers_and_preserve_reconstruction() -> None:
 def test_tree_configuration_namespaces_contain_only_rules() -> None:
     ctx = Context()
     assert ctx.get("$.tree").keys() == ("data",)
-    assert DATA_TREE_REF.path == "$.tree.data.rules"
     view = ctx.get("$.tree.data")
     assert tuple(view.keys()) == ("rules",)
-    assert view.get("rules") is ctx.get(DATA_TREE_REF)
+    assert view.get("rules") is ctx.get("$.tree.data.rules")
     with pytest.raises(ContextPathError):
-        ctx.resolve("$.tree.data.resolver")
+        ctx.entry_def("$.tree.data.resolver")
     ctx.dispose()
 
 
 def test_evaluation_snapshots_evaluators_before_container_callbacks() -> None:
     ctx = Context()
-    evaluators = ctx.get(EVALUATORS_REF)
+    evaluators = ctx.get("$.eval.handlers")
     remove = ctx.effect(
         lambda: evaluators.register(
             ctx.scope, {int: lambda ctx, values: [10] * len(values)}
@@ -212,12 +178,13 @@ def test_evaluation_snapshots_evaluators_before_container_callbacks() -> None:
         return (box.value,), TreeAux()
 
     ctx.effect(
-        lambda: ctx.get(DATA_TREE_REF).register(
+        lambda: ctx.get("$.tree.data.rules").register(
             ctx.scope, TreeRules({Box: TreeHandler(flatten, BOX_HANDLER.unflatten)})
         )
     )
     assert eval_tree(ctx, Box(1)) == Box(10)
-    assert eval_tree(ctx, Box(1)) == Box(1)
+    with pytest.raises(TypeError, match="leaf type int"):
+        eval_tree(ctx, Box(1))
     ctx.dispose()
 
 
@@ -231,12 +198,12 @@ async def test_inflight_evaluation_uses_captured_rules_until_reconstruction() ->
         return [value + 1 for value in values]
 
     remove_rules = ctx.effect(
-        lambda: ctx.get(DATA_TREE_REF).register(
+        lambda: ctx.get("$.tree.data.rules").register(
             ctx.scope, TreeRules({Box: BOX_HANDLER})
         )
     )
     remove_evaluator = ctx.effect(
-        lambda: ctx.get(EVALUATORS_REF).register(ctx.scope, {int: evaluate})
+        lambda: ctx.get("$.eval.handlers").register(ctx.scope, {int: evaluate})
     )
     pending = asyncio.create_task(await_result(eval_tree(ctx, Box(1))))
     await entered.wait()
@@ -245,7 +212,8 @@ async def test_inflight_evaluation_uses_captured_rules_until_reconstruction() ->
     finish.set()
     assert await pending == Box(2)
     tree = Box(1)
-    assert eval_tree(ctx, tree) is tree
+    with pytest.raises(TypeError, match="leaf type Box"):
+        eval_tree(ctx, tree)
     await await_result(ctx.dispose())
 
 
@@ -257,23 +225,22 @@ def test_node_assembly_stays_independent_of_the_execution_context() -> None:
     graph = consume.partial(value=auto(Box(3)))
     left, right = Context(), Context()
     left.effect(
-        lambda: left.get(DATA_TREE_REF).register(
+        lambda: left.get("$.tree.data.rules").register(
             left.scope, TreeRules({Box: BOX_HANDLER})
         )
     )
     left.effect(
-        lambda: left.get(EVALUATORS_REF).register(
+        lambda: left.get("$.eval.handlers").register(
             left.scope, {int: lambda ctx, values: [value * 2 for value in values]}
         )
     )
     assert graph(left) == Box(6)
-    assert graph(right) == Box(3)
-    rules = left.get(INSPECTION_TREE_RULES_REF).resolve(left.scope)
+    with pytest.raises(TypeError, match="leaf type Box"):
+        graph(right)
+    rules = left.get("$.inspection.tree_rules").resolve(left.scope)
     assert list(iter_leaves(graph, rules=rules)) == [
         graph.func,
         graph.get("value").value,
-        True,
-        None,
     ]
     left.dispose()
     right.dispose()
@@ -281,14 +248,14 @@ def test_node_assembly_stays_independent_of_the_execution_context() -> None:
 
 def test_node_result_uses_scoped_data_tree_rules() -> None:
     root = Context()
-    root.declare({"group": {"value": Schema.leaf()}})
+    root.declare({"group": {"value": leaf()}})
     plugin = root.fork()
     handler = TreeHandler(
         lambda box: ((box.value,), TreeAux(children_keys=(AttributeKey("value"),))),
         BOX_HANDLER.unflatten,
     )
     plugin.effect(
-        lambda: root.get(DATA_TREE_REF).register(
+        lambda: root.get("$.tree.data.rules").register(
             plugin.scope, TreeRules({Box: handler})
         )
     )
@@ -296,7 +263,7 @@ def test_node_result_uses_scoped_data_tree_rules() -> None:
     assert node(lambda: result).to(Box("group.value"))(root) is result
     assert root.get("group.value") == 7
     plugin.dispose()
-    assert Box not in root.get(DATA_TREE_REF).resolve(root.scope).handlers
+    assert Box not in root.get("$.tree.data.rules").resolve(root.scope).handlers
     assert root.get("group.value") == 7
     root.dispose()
 
@@ -316,26 +283,26 @@ def test_failed_default_application_releases_partial_root(monkeypatch) -> None:
     with pytest.raises(ValueError, match="applying defaults failed"):
         Context()
     ctx = constructed[0]
-    assert not ctx._schema._stores
-    assert not ctx._store._data
+    assert not ctx._store._entries
+    assert not ctx._store._entries
     assert all(not usage.viewers for usage in ctx._store._scope_usages.values())
     assert not ctx._lifecycle._effects
 
 
 @pytest.mark.parametrize(
-    ("ref", "wrap", "builtin"),
+    ("path", "wrap", "builtin"),
     [
-        (DATA_TREE_REF, TreeRules, list),
-        (INSPECTION_TREE_RULES_REF, TreeRules, list),
-        (EVALUATORS_REF, dict, Ref),
+        ("$.tree.data.rules", TreeRules, list),
+        ("$.inspection.tree_rules", TreeRules, list),
+        ("$.eval.handlers", dict, str),
     ],
 )
 def test_default_layers_reject_conflicting_batches_without_partial_registration(
-    ref, wrap, builtin
+    path, wrap, builtin
 ) -> None:
     ctx = Context()
-    compose = ctx.get(ref)
-    handler = (lambda ctx, values: values) if ref == EVALUATORS_REF else BOX_HANDLER
+    compose = ctx.get(path)
+    handler = (lambda ctx, values: values) if path == "$.eval.handlers" else BOX_HANDLER
     initial = compose.resolve(ctx.scope)
     count = len(compose)
 
@@ -358,25 +325,27 @@ def test_default_layers_reject_conflicting_batches_without_partial_registration(
 
 
 @pytest.mark.parametrize(
-    ("ref", "wrap"),
+    ("path", "wrap"),
     [
-        (DATA_TREE_REF, TreeRules),
-        (INSPECTION_TREE_RULES_REF, TreeRules),
-        (EVALUATORS_REF, dict),
+        ("$.tree.data.rules", TreeRules),
+        ("$.inspection.tree_rules", TreeRules),
+        ("$.eval.handlers", dict),
     ],
 )
 def test_shared_identity_rejects_duplicate_classes_but_child_layers_can_override(
-    ref, wrap
+    path, wrap
 ) -> None:
     root = Context()
-    compose = root.get(ref)
+    compose = root.get(path)
     identity = Identity()
-    left = root.derive(bindings={compose: identity})
-    right = root.derive(bindings={compose: identity})
-    first = (lambda ctx, values: values) if ref == EVALUATORS_REF else BOX_HANDLER
+    left = root.derive()
+    compose.bind(left.scope, identity)
+    right = root.derive()
+    compose.bind(right.scope, identity)
+    first = (lambda ctx, values: values) if path == "$.eval.handlers" else BOX_HANDLER
     second = (
         (lambda ctx, values: [])
-        if ref == EVALUATORS_REF
+        if path == "$.eval.handlers"
         else TreeHandler(lambda box: ((2,), TreeAux()), BOX_HANDLER.unflatten)
     )
     left.effect(lambda: compose.register(left.scope, wrap({Box: first})))
@@ -387,7 +356,7 @@ def test_shared_identity_rejects_duplicate_classes_but_child_layers_can_override
     child = right.derive()
     remove = child.effect(lambda: compose.register(child.scope, wrap({Box: second})))
     effective = compose.resolve(child.scope)
-    handlers = effective if ref == EVALUATORS_REF else effective.handlers
+    handlers = effective if path == "$.eval.handlers" else effective.handlers
     assert handlers[Box] is second
     remove()
     assert compose.resolve(child.scope) == inherited
@@ -400,7 +369,7 @@ def test_shared_identity_rejects_duplicate_classes_but_child_layers_can_override
 
 def test_evaluator_layer_keeps_registration_keys_after_source_mapping_changes() -> None:
     ctx = Context()
-    compose = ctx.get(EVALUATORS_REF)
+    compose = ctx.get("$.eval.handlers")
 
     def handler(ctx, values):
         return values
@@ -418,7 +387,7 @@ def test_evaluator_layer_keeps_registration_keys_after_source_mapping_changes() 
 
 def test_tree_layer_empty_registrations_can_be_disposed_independently() -> None:
     ctx = Context()
-    compose = ctx.get(DATA_TREE_REF)
+    compose = ctx.get("$.tree.data.rules")
     remove = ctx.effect(lambda: compose.register(ctx.scope, TreeRules()))
     other = ctx.effect(lambda: compose.register(ctx.scope, TreeRules()))
     assert compose.resolve(ctx.scope).handlers == DATA_RULES.handlers
@@ -429,20 +398,34 @@ def test_tree_layer_empty_registrations_can_be_disposed_independently() -> None:
     ctx.dispose()
 
 
-def test_constructor_binds_root_paths_before_installing_defaults_and_facet() -> None:
-    identity = Identity()
-    root = Context(
-        bindings={DATA_TREE_REF: identity},
-        facet_factory=lambda ctx: ctx.get(DATA_TREE_REF, local=True),
-    )
+def test_shared_defaults_reject_provider_replacement_but_allow_layer_binding() -> None:
+    with pytest.raises(ContextPathError, match="Shared path"):
+        Context(
+            bindings={"$.tree.data.rules": Identity()},
+            facet_factory=lambda _: pytest.fail("Unexpected facet construction"),
+        )
+    root = Context(facet_factory=lambda ctx: ctx.get("$.tree.data.rules", local=True))
     try:
-        assert root.binding(DATA_TREE_REF).identity is identity
-        assert root.facet is root.get(DATA_TREE_REF)
+        assert root.facet is root.get("$.tree.data.rules")
         assert root.facet.resolve(root.scope).handlers
-        child = root.derive(bindings={DATA_TREE_REF: ScopeBinding(blocked=True)})
-        assert not child.exists(DATA_TREE_REF)
-        assert root.get(DATA_TREE_REF) is root.facet
-        assert child.bind({DATA_TREE_REF: None}) is None
-        assert child.get(DATA_TREE_REF) is root.facet
+        child = root.derive()
+        root.facet.bind(child.scope, ScopeBinding(blocked=True))
+        defaults = root.get("$").flatten()
+        assert set(defaults) == {
+            "$.tree.data.rules",
+            "$.eval.handlers",
+            "$.inspection.tree_rules",
+        }
+        assert child.get("$", local=True).flatten(local=True) == defaults
+        for key, provider in defaults.items():
+            assert child.get(key) is provider
+            assert child.binding(key) is root.binding(key) is not None
+            with pytest.raises(ContextPathError, match="Shared path"):
+                child.bind(key, None)
+            with pytest.raises(ContextPathError, match="existing"):
+                child.register(key, object())
+        assert not root.facet.resolve(child.scope).handlers
+        root.facet.bind(child.scope, None)
+        assert root.facet.resolve(child.scope).handlers
     finally:
         root.dispose()
